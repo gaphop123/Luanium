@@ -1,12 +1,57 @@
 --[[
-    Luanium v1.0.0
+    Luanium v1.0.1
     Universal Web Compiler Framework for Roblox executors
     Single-file library. All modules, adapters, parsers and plugin system live here.
     Designed for executor environments that may expose request / http_request / syn.request / http.request / game:HttpGet.
+
+    Changelog (1.0.1):
+    - Fixed: <!DOCTYPE html> (and any <!...> declaration) was tokenized as a
+      regular start tag, got pushed onto the parse stack, and never closed --
+      corrupting the whole document tree and emitting a false "unclosed tag"
+      diagnostic for nearly every real HTML document.
+    - Fixed: content inside <script>/<style> was tokenized as normal markup,
+      so any "<" in inline JS/CSS (comparisons, template strings, a literal
+      "</script>" inside a string, etc.) could desynchronize the parser.
+      Script/style bodies are now treated as raw text up to the matching
+      end tag, like a real HTML tokenizer does.
+    - Fixed: CSS pseudo-classes/elements (":hover", "::before", ...) lost
+      their colon and gained a spurious space while the selector was being
+      rebuilt from tokens (e.g. "a:hover" became "a hover").
+    - Fixed: GetCapabilities()/GetLanguages() cached a one-time snapshot, so
+      a plugin registered after the first call never showed up. The cache
+      is now invalidated on RegisterPlugin/UnregisterPlugin (new).
+    - Fixed: Compile() always re-ran language auto-detection (and any
+      plugin detect() hooks), silently overriding an explicit
+      config.language, unlike Parse/Transform/Validate which already
+      respected it.
+    - Fixed: the per-session request cap was checked before the cache
+      lookup, so once the cap was hit, even already-cached URLs started
+      failing instead of being served from cache.
+    - Fixed: DEFAULTS.allowRemoteFetch was only enforced in :Fetch(), so
+      HTTP:Get/Post (and anything using them, like target="remote"
+      transforms) could bypass it entirely. It's now enforced centrally,
+      and Configure() (new) is the supported way to flip it.
+    - Fixed: a custom HTTP transport returning a table without an explicit
+      `.Success` field was rejected outright instead of letting
+      normalizeResponse() infer success from the status code the way the
+      built-in transports already do.
+    - Fixed: Json.serialize's array/object detection only checked that keys
+      were numeric, not that they formed the dense sequence 1..n, so a
+      sparse or oddly-keyed table silently serialized as a corrupted array.
+    - Fixed: if the only available native HTTP transport threw an error,
+      the real error message was discarded in favor of a generic "no
+      transport available", making failures hard to diagnose.
+    - Fixed: a dead `success = #diagnostics == 0 or true` expression in the
+      HTML parse stage that always evaluated to true no matter what (left
+      as `true` with a comment explaining the intent: HTML parsing is
+      lenient, so diagnostics are warnings, not parse failures).
+    - Added: Configure()/GetConfig(), ResetSession(), UnregisterPlugin().
+    - Improved: cache eviction now tracks entry count incrementally instead
+      of re-walking the whole cache with `pairs` on every eviction step.
 ]]
 
 local Luanium = {
-    _VERSION = "1.0.0",
+    _VERSION = "1.0.1",
     _NAME = "Luanium",
 }
 
@@ -92,9 +137,10 @@ local state = {
     requestCount = 0,
     cache = {},          -- key -> { value, size, ts }
     cacheBytes = 0,
+    cacheCount = 0,      -- maintained incrementally; mirrors # of keys in state.cache
     plugins = {},        -- name -> plugin table
     transport = nil,     -- custom HTTP transport
-    capabilities = nil,  -- cached capability snapshot
+    capabilities = nil,  -- cached capability snapshot (invalidated on plugin register/unregister/Configure)
 }
 
 --------------------------------------------------------------------------------
@@ -121,13 +167,11 @@ local function cacheSet(kind, key, value, size)
     size = size or (isString(value) and #value or 256)
     if size > DEFAULTS.maxCacheBytes then return end
 
-    -- Evict oldest if needed
+    -- Evict oldest entries (by last-access time) until the new entry fits.
+    -- state.cacheCount is maintained incrementally below so this doesn't
+    -- need to re-walk the whole cache with `pairs` just to count it.
     while (state.cacheBytes + size > DEFAULTS.maxCacheBytes)
-        or (function()
-            local n = 0
-            for _ in pairs(state.cache) do n = n + 1 end
-            return n >= DEFAULTS.maxCacheEntries
-        end)() do
+        or (state.cacheCount >= DEFAULTS.maxCacheEntries) do
         local oldestKey, oldestTs = nil, math.huge
         for k, e in pairs(state.cache) do
             if e.ts < oldestTs then
@@ -138,19 +182,23 @@ local function cacheSet(kind, key, value, size)
         if not oldestKey then break end
         state.cacheBytes = state.cacheBytes - (state.cache[oldestKey].size or 0)
         state.cache[oldestKey] = nil
+        state.cacheCount = state.cacheCount - 1
     end
 
     local k = cacheKey(kind, key)
     if state.cache[k] then
         state.cacheBytes = state.cacheBytes - (state.cache[k].size or 0)
+        state.cacheCount = state.cacheCount - 1
     end
     state.cache[k] = { value = value, size = size, ts = os.clock() }
     state.cacheBytes = state.cacheBytes + size
+    state.cacheCount = state.cacheCount + 1
 end
 
 local function clearCache()
     state.cache = {}
     state.cacheBytes = 0
+    state.cacheCount = 0
 end
 
 --------------------------------------------------------------------------------
@@ -224,19 +272,29 @@ local function callNativeRequest(method, url, headers, body, timeout)
         opts.Timeout = timeout
     end
 
+    -- Keep the most recent failure message around: if every detected
+    -- transport exists but throws, the caller should see why it failed
+    -- rather than a generic "no transport available" (which previously
+    -- discarded the pcall error entirely for every branch but game:HttpGet).
+    local lastErr = nil
+
     for _, name in ipairs(transports) do
         if name == "syn.request" then
             local ok, res = pcall(syn.request, opts)
             if ok then return true, normalizeResponse(res) end
+            lastErr = tostring(res)
         elseif name == "http_request" then
             local ok, res = pcall(http_request, opts)
             if ok then return true, normalizeResponse(res) end
+            lastErr = tostring(res)
         elseif name == "request" then
             local ok, res = pcall(request, opts)
             if ok then return true, normalizeResponse(res) end
+            lastErr = tostring(res)
         elseif name == "http.request" then
             local ok, res = pcall(http.request, opts)
             if ok then return true, normalizeResponse(res) end
+            lastErr = tostring(res)
         elseif name == "game:HttpGet" and method == "GET" then
             -- game:HttpGet is GET-only and returns body string (or errors)
             local ok, bodyOrErr = pcall(function()
@@ -250,12 +308,11 @@ local function callNativeRequest(method, url, headers, body, timeout)
                     Headers = {},
                     Body = tostring(bodyOrErr),
                 }
-            else
-                return false, tostring(bodyOrErr)
             end
+            lastErr = tostring(bodyOrErr)
         end
     end
-    return false, "No compatible HTTP transport available"
+    return false, lastErr or "No compatible HTTP transport available"
 end
 
 local function validateUrl(url)
@@ -273,12 +330,13 @@ local function validateUrl(url)
     return true
 end
 
-local function enforceLimits(url)
+local function enforceLimits()
+    -- URL shape is validated separately (see doRequest) so that a cache hit
+    -- -- which needs no network call -- is never rejected by the session
+    -- request cap below.
     if state.requestCount >= DEFAULTS.maxRequestsPerSession then
         return false, "Request limit reached for this session"
     end
-    local ok, err = validateUrl(url)
-    if not ok then return false, err end
     return true
 end
 
@@ -340,12 +398,16 @@ local function doRequest(method, url, body, options, callback)
         return res
     end
 
-    local okLimit, errLimit = enforceLimits(url)
-    if not okLimit then
-        return fail(errLimit)
+    local okUrl, errUrl = validateUrl(url)
+    if not okUrl then
+        return fail(errUrl)
     end
 
-    -- Cache GET only
+    -- Cache GET only. Checked up front -- after URL validation but before
+    -- the session request cap and the allowRemoteFetch switch below -- so a
+    -- cached response is still served even once the live-request budget is
+    -- spent or remote fetch has been turned off: nothing goes over the
+    -- network for a cache hit, so neither limit applies to it.
     if method == "GET" and DEFAULTS.allowCache and not options.noCache then
         local cached = cacheGet("http", method .. ":" .. url)
         if cached then
@@ -364,6 +426,17 @@ local function doRequest(method, url, body, options, callback)
         end
     end
 
+    if not DEFAULTS.allowRemoteFetch then
+        -- Enforced here (not just in :Fetch) so HTTP:Get/HTTP:Post, a custom
+        -- transport, and target="remote" transforms can't bypass it.
+        return fail("Remote fetch is disabled (see Luanium:Configure)")
+    end
+
+    local okLimit, errLimit = enforceLimits()
+    if not okLimit then
+        return fail(errLimit)
+    end
+
     state.requestCount = state.requestCount + 1
 
     local ok, result
@@ -372,7 +445,10 @@ local function doRequest(method, url, body, options, callback)
         if not ok then
             return fail("Custom transport error: " .. tostring(result))
         end
-        if type(result) == "table" and result.Success ~= nil then
+        if type(result) == "table" then
+            -- normalizeResponse already infers Success from the status code
+            -- when the transport didn't set one explicitly; requiring
+            -- result.Success ~= nil here used to reject that common case.
             result = normalizeResponse(result)
         elseif type(result) == "string" then
             -- transport returned body only
@@ -608,6 +684,20 @@ function HtmlParser.tokenize(source)
                     buf = buf .. lex.advance()
                 end
                 table.insert(tokens, { type = "comment", value = buf, line = startLine, column = startCol })
+            elseif lex.peek() == "!" then
+                -- A declaration such as <!DOCTYPE html> (or any other
+                -- <!...> construct). These never have a matching close tag,
+                -- so they must NOT be emitted as a start_tag: doing so used
+                -- to push them onto the parse stack with nothing left to
+                -- ever pop them, nesting the entire rest of the document
+                -- one level deeper and producing a false "unclosed tag"
+                -- diagnostic for virtually every real HTML document.
+                local buf = ""
+                while not lex.eof() and lex.peek() ~= ">" do
+                    buf = buf .. lex.advance()
+                end
+                if lex.peek() == ">" then lex.advance() end
+                table.insert(tokens, { type = "doctype", value = buf, line = startLine, column = startCol })
             elseif lex.peek() == "/" then
                 lex.advance()
                 local name = ""
@@ -666,14 +756,41 @@ function HtmlParser.tokenize(source)
                     selfClosing = true
                 end
                 if lex.peek() == ">" then lex.advance() end
+                local tagName = string.lower(name)
                 table.insert(tokens, {
                     type = "start_tag",
-                    name = string.lower(name),
+                    name = tagName,
                     attrs = attrs,
                     selfClosing = selfClosing,
                     line = startLine,
                     column = startCol,
                 })
+
+                -- <script> and <style> bodies are raw text in real HTML: a
+                -- "<" inside inline JS/CSS (comparisons, template strings, a
+                -- literal "</script>" inside a string, etc.) is NOT markup
+                -- and must not be re-tokenized as a tag. Scan ahead for the
+                -- matching end tag (case-insensitively) and emit everything
+                -- up to it as a single text token.
+                if not selfClosing and (tagName == "script" or tagName == "style") then
+                    local closeTag = "</" .. tagName
+                    local rawLine, rawCol = lex.line(), lex.col()
+                    local raw = ""
+                    while not lex.eof() do
+                        local isCloseTag = true
+                        for k = 0, #closeTag - 1 do
+                            if string.lower(lex.peek(k)) ~= string.sub(closeTag, k + 1, k + 1) then
+                                isCloseTag = false
+                                break
+                            end
+                        end
+                        if isCloseTag then break end
+                        raw = raw .. lex.advance()
+                    end
+                    if raw ~= "" then
+                        table.insert(tokens, { type = "text", value = raw, line = rawLine, column = rawCol, raw = true })
+                    end
+                end
             end
         else
             local startLine, startCol = lex.line(), lex.col()
@@ -738,6 +855,13 @@ function HtmlParser.parse(source)
         elseif tok.type == "comment" then
             table.insert(stack[#stack].children, {
                 type = "comment",
+                value = tok.value,
+                line = tok.line,
+                column = tok.column,
+            })
+        elseif tok.type == "doctype" then
+            table.insert(stack[#stack].children, {
+                type = "doctype",
                 value = tok.value,
                 line = tok.line,
                 column = tok.column,
@@ -842,13 +966,20 @@ function CssParser.parse(source)
         if not peek() then break end
 
         -- selector list
+        -- Note: a colon is appended directly (no preceding space), and the
+        -- ident/string right after it also skips the space, so pseudo-
+        -- classes/elements round-trip correctly: "a:hover" previously lost
+        -- its colon entirely and gained a stray space ("a hover"); ":" and
+        -- "::" (e.g. "div::before") now both work.
         local selectors = {}
         local sel = ""
         while peek() and peek().type ~= "lbrace" do
             local t = nextTok()
             if t.type == "ident" or t.type == "string" then
-                if sel ~= "" then sel = sel .. " " end
+                if sel ~= "" and string.sub(sel, -1) ~= ":" then sel = sel .. " " end
                 sel = sel .. t.value
+            elseif t.type == "colon" then
+                sel = sel .. ":"
             elseif t.type == "comma" then
                 if sel ~= "" then table.insert(selectors, sel); sel = "" end
             elseif t.type == "comment" then
@@ -955,12 +1086,23 @@ function Json.serialize(value)
         return true, '"' .. string.gsub(value, '"', '\\"') .. '"'
     end
     if type(value) == "table" then
-        -- shallow array or object detection
+        -- Array detection: keys must form the dense sequence 1..n. Checking
+        -- only "are all keys numbers" let a sparse or float/negative-keyed
+        -- table (e.g. {[1]=1,[5]=2}) through as an "array", silently
+        -- dropping or misaligning entries when serialized below.
         local isArray = true
         local n = 0
+        local maxIndex = 0
         for k, _ in pairs(value) do
             n = n + 1
-            if type(k) ~= "number" then isArray = false break end
+            if type(k) ~= "number" or k ~= math.floor(k) or k < 1 then
+                isArray = false
+            elseif k > maxIndex then
+                maxIndex = k
+            end
+        end
+        if isArray and n ~= maxIndex then
+            isArray = false
         end
         if isArray then
             local parts = {}
@@ -983,6 +1125,12 @@ function Json.serialize(value)
     end
     return false, "Unsupported type for JSON serialize"
 end
+
+-- Previously Json.parse/Json.serialize were only reachable indirectly
+-- through Luanium:Parse({language="json"}); serialize in particular had no
+-- caller at all anywhere in the module. Exposing it (matching how HTTP is
+-- exposed as Luanium.HTTP) lets callers and plugins actually use it.
+Luanium.Json = Json
 
 --------------------------------------------------------------------------------
 -- JavaScript / TS / JSX / PHP stubs (no full parser)
@@ -1138,6 +1286,22 @@ function Luanium:RegisterPlugin(plugin)
         return false, "Plugin already registered: " .. plugin.name
     end
     state.plugins[plugin.name] = plugin
+    -- GetCapabilities() caches its snapshot; without this, a plugin
+    -- registered after the first GetCapabilities()/GetLanguages() call
+    -- would never show up for the rest of the session.
+    state.capabilities = nil
+    return true
+end
+
+function Luanium:UnregisterPlugin(name)
+    if not isString(name) or name == "" then
+        return false, "name must be a non-empty string"
+    end
+    if not state.plugins[name] then
+        return false, "No plugin registered with name: " .. name
+    end
+    state.plugins[name] = nil
+    state.capabilities = nil
     return true
 end
 
@@ -1217,7 +1381,10 @@ local function stageParse(config, language)
     if language == "html" then
         local ast, diagnostics = HtmlParser.parse(source)
         return makeResult({
-            success = #diagnostics == 0 or true, -- warnings ok
+            success = true, -- HTML parsing is lenient; issues are reported as diagnostics, not failures
+            -- (previously `#diagnostics == 0 or true`, an expression that is
+            -- always true regardless of diagnostics -- harmless, but
+            -- misleading, so it's written plainly now)
             language = "html",
             stage = "parse",
             output = ast,
@@ -1422,9 +1589,18 @@ local function stageCompile(config)
         })
     end
 
-    -- Detect
-    local det = stageDetect(config)
-    local language = det.language or "unknown"
+    -- Respect an explicit language the same way Parse/Transform/Validate do.
+    -- Previously this always called stageDetect(), which also runs every
+    -- registered plugin's detect() hook -- so an explicit config.language
+    -- could be silently overridden by a plugin even though Compile() never
+    -- asked it to guess.
+    local language = config.language
+    if not language or language == "auto" then
+        local det = stageDetect(config)
+        language = det.language or "unknown"
+    else
+        language = string.lower(language)
+    end
 
     -- Plugin compile path
     local plugin = findPluginForLanguage(language, "compile")
@@ -1583,6 +1759,8 @@ function Luanium:GetCapabilities()
             cache = DEFAULTS.allowCache,
             plugins = true,
             customTransport = true,
+            configurable = true, -- see Luanium:Configure()/GetConfig()
+            allowRemoteFetch = DEFAULTS.allowRemoteFetch,
             maxSourceBytes = DEFAULTS.maxSourceBytes,
             maxResponseBytes = DEFAULTS.maxResponseBytes,
             maxRequestsPerSession = DEFAULTS.maxRequestsPerSession,
@@ -1598,6 +1776,57 @@ function Luanium:GetCapabilities()
     }
     state.capabilities = caps
     return deepCopy(caps)
+end
+
+-- Keys Configure()/GetConfig() are allowed to touch, grouped by expected type.
+local CONFIGURABLE_NUMERIC_KEYS = {
+    "maxSourceBytes", "maxResponseBytes", "maxCacheEntries",
+    "maxCacheBytes", "maxRequestsPerSession", "requestTimeout",
+}
+local CONFIGURABLE_BOOLEAN_KEYS = { "allowCache", "allowRemoteFetch" }
+
+function Luanium:GetConfig()
+    return shallowCopy(DEFAULTS)
+end
+
+function Luanium:Configure(options)
+    -- Previously DEFAULTS (maxSourceBytes, allowRemoteFetch, etc.) could
+    -- only ever be changed by editing the source: there was no supported
+    -- way to, say, turn allowRemoteFetch off, or raise maxRequestsPerSession
+    -- for a long-running script. This validates and applies changes, and
+    -- invalidates the cached GetCapabilities() snapshot since it embeds
+    -- several of these values.
+    if not isTable(options) then
+        return false, "options must be a table"
+    end
+    for _, key in ipairs(CONFIGURABLE_NUMERIC_KEYS) do
+        local v = options[key]
+        if v ~= nil and (not isNumber(v) or v < 0) then
+            return false, key .. " must be a non-negative number"
+        end
+    end
+    for _, key in ipairs(CONFIGURABLE_BOOLEAN_KEYS) do
+        local v = options[key]
+        if v ~= nil and type(v) ~= "boolean" then
+            return false, key .. " must be a boolean"
+        end
+    end
+    for _, key in ipairs(CONFIGURABLE_NUMERIC_KEYS) do
+        if options[key] ~= nil then DEFAULTS[key] = options[key] end
+    end
+    for _, key in ipairs(CONFIGURABLE_BOOLEAN_KEYS) do
+        if options[key] ~= nil then DEFAULTS[key] = options[key] end
+    end
+    state.capabilities = nil
+    return true
+end
+
+function Luanium:ResetSession()
+    -- Without this, once maxRequestsPerSession is hit, every future live
+    -- request fails for the rest of the script's lifetime with no way to
+    -- recover short of reloading the whole module.
+    state.requestCount = 0
+    return true
 end
 
 function Luanium:ClearCache()
