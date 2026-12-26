@@ -2,7 +2,9 @@
 
 **Luanium** is a minimal Universal Web Compiler Framework written in pure Luau for Roblox executor environments. It provides HTTP transport adapters, a callback-based compile pipeline, basic parsers for HTML / CSS / JSON, language detection, a plugin registry, and resource limits.
 
-Version: **1.0.0**
+Version: **1.0.1**
+
+> **1.0.1 — bug-fix release.** `<!DOCTYPE ...>` no longer corrupts the HTML tree, `<script>`/`<style>` bodies are now parsed as raw text instead of markup, CSS `:pseudo-classes` / `::pseudo-elements` no longer lose their colon, registering a plugin no longer leaves a stale `GetCapabilities()` snapshot, `Compile()` now respects an explicit `language` the same way `Parse`/`Transform`/`Validate` already did, a cached GET response is served even past the session request cap, and `allowRemoteFetch` is enforced everywhere (not just in `:Fetch`) — and is finally configurable, via the new `Configure()`/`GetConfig()`. Full list in **Changelog** at the bottom.
 
 Repository structure (exactly two files):
 
@@ -22,7 +24,7 @@ local Luanium = loadstring(
     game:HttpGet("https://raw.githubusercontent.com/gaphop123/Luanium/main/luanium.luau")
 )()
 
-print(Luanium:GetVersion())  -- "1.0.0"
+print(Luanium:GetVersion())  -- "1.0.1"
 ```
 
 Replace the URL with a real raw file URL when you host the library. Luanium does **not** auto-update or execute code from untrusted sources beyond what you explicitly request via the HTTP API.
@@ -112,6 +114,9 @@ Luanium.HTTP:SetTransport(function(method, url, headers, body, timeout)
     if not ok then return false, tostring(raw) end
     return true, raw
 end)
+-- The returned table may omit `Success` entirely — it's inferred from
+-- `StatusCode` (200-299 = success), the same way built-in transports
+-- are normalized, so a plain `{ StatusCode = 200, Body = "..." }` is fine.
 
 -- Inspect
 local caps = Luanium.HTTP:GetCapabilities()
@@ -158,8 +163,14 @@ Luanium:GetLanguages()
 Luanium:GetCapabilities()
 Luanium:GetVersion()
 Luanium:RegisterPlugin(plugin)
+Luanium:UnregisterPlugin(name)
 Luanium:ClearCache()
+Luanium:ResetSession()
+Luanium:Configure(options)
+Luanium:GetConfig()
 ```
+
+An explicit `config.language` (anything other than `nil`/`"auto"`) is always respected by `Parse`, `Transform`, `Validate`, and `Compile` — auto-detection, including any plugin `detect()` hook, only runs when the language is left unset or `"auto"`.
 
 ### Config fields
 
@@ -238,9 +249,9 @@ end)
 
 | Language     | Detect | Parse | Transform | Compile | Notes |
 |--------------|--------|-------|-----------|---------|-------|
-| HTML         | ✓      | ✓     | ✓ (ast/ir/source) | ✓ | Basic tags, attributes, text, comments. Not browser-grade. |
-| CSS          | ✓      | ✓     | ✓         | ✓       | Rules, selectors, declarations, comments, strings. No full at-rules/cascade. |
-| JSON         | ✓      | ✓     | ✓         | ✓       | Uses `HttpService:JSONDecode/Encode` when available. |
+| HTML         | ✓      | ✓     | ✓ (ast/ir/source) | ✓ | Tags, attributes, text, comments, `<!DOCTYPE ...>` declarations. `<script>`/`<style>` bodies are parsed as raw text, not markup. Not browser-grade. |
+| CSS          | ✓      | ✓     | ✓         | ✓       | Rules, selectors (including `:pseudo-classes` / `::pseudo-elements`), declarations, comments, strings. No full at-rules/cascade. |
+| JSON         | ✓      | ✓     | ✓         | ✓       | Uses `HttpService:JSONDecode/Encode` when available; see **JSON helper** below. |
 | JavaScript   | ✓      | ✗*    | ✗         | ✗       | *Structural bracket/string check only. Full parse → plugin or remote. |
 | TypeScript   | ✓      | ✗*    | ✗         | ✗       | Same limitation as JS. |
 | JSX / TSX    | ✓      | ✗     | ✗         | ✗       | Detection heuristic only. |
@@ -254,6 +265,19 @@ When a backend or full parser is missing the result uses:
 - `error.code = "BACKEND_UNAVAILABLE"` or `"PARSER_UNAVAILABLE"`
 
 Regex is **not** treated as a substitute for a real JavaScript/TypeScript parser. HTML/CSS/JS/React/PHP cannot be executed inside Luau by this library.
+
+---
+
+## JSON helper
+
+`Json.parse`/`Json.serialize` are exposed directly as `Luanium.Json`, independent of the compile pipeline:
+
+```lua
+local ok, data = Luanium.Json.parse('{"a":1,"b":[1,2,3]}')
+local ok2, str = Luanium.Json.serialize({ a = 1, b = { 1, 2, 3 } })
+```
+
+Both use `HttpService:JSONDecode`/`JSONEncode` when available (the standard Roblox case) and fall back to a minimal built-in implementation otherwise — the fallback decoder only accepts an empty object/array (`{}`/`[]`); full fallback parsing requires `HttpService`.
 
 ---
 
@@ -290,32 +314,53 @@ local ok, err = Luanium:RegisterPlugin({
 })
 ```
 
+Remove one later with:
+
+```lua
+local ok, err = Luanium:UnregisterPlugin("Example")
+```
+
 Rules:
 
 - `name`, `version`, `languages`, `capabilities` are required.
 - If `capabilities.parse/transform/compile` is `true`, the matching function must exist.
 - Invalid plugins are rejected; undeclared capabilities are never advertised.
 - Built-in language entries are extended when a plugin supplies new languages.
+- `RegisterPlugin`/`UnregisterPlugin` invalidate the cached `GetCapabilities()`/`GetLanguages()` snapshot, so a newly added (or removed) language shows up on the very next call — it's no longer necessary to call either before anything else to see an accurate snapshot.
+- A plugin's `detect()` is only ever consulted during auto-detection; it cannot override a `config.language` you set explicitly on `Parse`/`Transform`/`Validate`/`Compile`.
 
 ---
 
 ## Cache & resource limits
 
-Defaults (tunable only by editing the library constants):
+Defaults — adjustable at runtime via `Luanium:Configure({...})` (previously these could only be changed by editing the library's source constants):
 
-| Limit                    | Default        |
-|--------------------------|----------------|
-| Max source size          | 2 MiB          |
-| Max HTTP response size   | 4 MiB          |
-| Max cache entries        | 32             |
-| Max cache bytes          | 8 MiB          |
-| Max requests / session   | 64             |
-| Request timeout          | 30 s           |
+| Limit                   | Default | `Configure()` key        |
+|-------------------------|---------|---------------------------|
+| Max source size         | 2 MiB   | `maxSourceBytes`           |
+| Max HTTP response size  | 4 MiB   | `maxResponseBytes`         |
+| Max cache entries       | 32      | `maxCacheEntries`          |
+| Max cache bytes         | 8 MiB   | `maxCacheBytes`            |
+| Max requests / session  | 64      | `maxRequestsPerSession`    |
+| Request timeout         | 30 s    | `requestTimeout`           |
+| Cache enabled           | `true`  | `allowCache` (boolean)     |
+| Remote fetch enabled    | `true`  | `allowRemoteFetch` (boolean) |
+
+```lua
+local ok, err = Luanium:Configure({
+    maxRequestsPerSession = 200,
+    allowRemoteFetch      = false, -- blocks HTTP:Get/Post and :Fetch alike
+})
+
+local current = Luanium:GetConfig()
+print(current.maxRequestsPerSession)
+```
 
 - GET responses may be cached; POST is never cached.
+- A cached GET is still served after the session's request cap is hit, or while `allowRemoteFetch` is `false` — a cache hit makes no network call, so neither limit applies to it.
 - `Luanium:ClearCache()` drops the in-memory cache.
+- `Luanium:ResetSession()` resets the per-session request counter. Previously, once `maxRequestsPerSession` was hit there was no way to recover short of reloading the whole library.
 - Nested dependency resolution of arbitrary depth is not performed.
-- Remote fetch can be conceptually disabled by the `allowRemoteFetch` default (true in this build).
 
 ---
 
@@ -325,8 +370,9 @@ Defaults (tunable only by editing the library constants):
 |----------------------|-------------------------------------------------|
 | Full HTTP GET/POST   | `syn.request` / `http_request` / `request` / `http.request` |
 | GET fallback         | `game:HttpGet`                                  |
-| JSON parse/serialize | `game:GetService("HttpService")`                |
+| JSON parse/serialize | `game:GetService("HttpService")` (falls back to a minimal built-in codec otherwise) |
 | Custom transport     | Your own function                               |
+| Everything else (parsing, plugins, `Configure`/`GetConfig`, caching) | Nothing — pure Luau |
 
 Call `Luanium.HTTP:GetCapabilities()` and `Luanium:GetCapabilities()` at runtime to see what is actually available in the current executor. The library does not claim universal executor support.
 
@@ -354,6 +400,10 @@ local Luanium = loadstring(game:HttpGet("https://raw.githubusercontent.com/OWNER
 print(Luanium:GetVersion())
 local caps = Luanium:GetCapabilities()
 
+-- Runtime configuration (new in 1.0.1)
+Luanium:Configure({ maxRequestsPerSession = 200 })
+local cfg = Luanium:GetConfig()
+
 -- HTTP
 Luanium.HTTP:Get("https://example.com", function(r) print(r.success) end)
 
@@ -369,10 +419,41 @@ end)
 
 -- Plugin
 Luanium:RegisterPlugin({ ... })
+Luanium:UnregisterPlugin("PluginName")
 
 -- Cleanup
 Luanium:ClearCache()
+Luanium:ResetSession()
 ```
+
+---
+
+## Changelog
+
+### 1.0.1 — bug fixes + runtime configuration
+
+**Fixed**
+- `<!DOCTYPE html>` (and any other `<!...>` declaration) was tokenized as a regular start tag, pushed onto the parse stack, and never closed — nesting the entire rest of the document one level deeper and producing a false "unclosed tag" diagnostic for nearly every real HTML document. Declarations are now their own non-nesting node.
+- Content inside `<script>`/`<style>` was tokenized as normal markup, so any `<` in inline JS/CSS (comparisons, template strings, a literal `</script>` inside a string) could desynchronize the parser. Their bodies are now treated as raw text up to the matching end tag.
+- CSS pseudo-classes/elements (`:hover`, `::before`, ...) lost their colon and gained a stray space while the selector was rebuilt from tokens — `a:hover` became `a hover`.
+- `GetCapabilities()`/`GetLanguages()` cached a one-time snapshot, so a plugin registered after the first call never showed up. The cache is now invalidated on `RegisterPlugin`/`UnregisterPlugin`.
+- `Compile()` always re-ran language auto-detection (including any plugin `detect()` hook), silently overriding an explicit `config.language`, unlike `Parse`/`Transform`/`Validate`, which already respected it.
+- The per-session request cap was checked *before* the cache lookup, so once the cap was hit, even already-cached URLs started failing instead of being served from cache.
+- `allowRemoteFetch` was only enforced in `:Fetch()`; `HTTP:Get`/`HTTP:Post` (and anything built on them, like `target = "remote"` transforms) could bypass it entirely. It's now enforced centrally, in addition to the existing `:Fetch()` check.
+- A custom HTTP transport returning a table without an explicit `.Success` field was rejected outright instead of letting the existing status-code inference handle it.
+- `Json.serialize`'s array/object detection only checked that keys were numeric, not that they formed the dense sequence `1..n`, so a sparse or oddly-keyed table could silently serialize as a corrupted array.
+- If the only available native HTTP transport threw an error, the real error message was discarded in favor of a generic "no transport available".
+- A dead expression in the HTML parse stage that always evaluated to `true` regardless of its condition was simplified (no behavior change — HTML parsing was already, and remains, lenient about diagnostics).
+
+**Added**
+- `Luanium:Configure(options)` / `Luanium:GetConfig()` — adjust the limits in **Cache & resource limits** at runtime instead of editing the library's source.
+- `Luanium:ResetSession()` — reset the per-session request counter.
+- `Luanium:UnregisterPlugin(name)` — companion to `RegisterPlugin`.
+- `Luanium.Json` — `Json.parse`/`Json.serialize` are now exposed publicly (see **JSON helper**), not just reachable indirectly through the compile pipeline.
+
+### 1.0.0
+
+Initial release.
 
 ---
 
