@@ -1,8 +1,33 @@
 --[[
-    Luanium v1.0.1
+    Luanium v1.1.0
     Universal Web Compiler Framework for Roblox executors
     Single-file library. All modules, adapters, parsers and plugin system live here.
     Designed for executor environments that may expose request / http_request / syn.request / http.request / game:HttpGet.
+
+    Changelog (1.1.0):
+    - Added: full pure-Luau JSON decoder (Json.parse works without HttpService,
+      with line/column errors). Kept HttpService path when available.
+    - Added: Luanium.Diagnostics — collect / merge / summary / format helpers.
+    - Added: Luanium.AST — walk, count, find, findByName over HTML/CSS ASTs.
+    - Added: Luanium.Format — json serialize helper + CSS minifier.
+    - Fixed: syntaxCheckJsLike now uses a proper stack so bracket types must
+      match (e.g. ([)] is correctly rejected). Previously only a single depth
+      counter was used.
+    - Fixed: Json.serialize now performs full JSON string escaping (\\, \",
+      \n, \r, \t, and control characters as \u00XX). Previously only "
+      was escaped, which could produce invalid JSON.
+    - Fixed: CSS tokenizer now emits number, dimension, percentage, hash,
+      function-name, parenthesis, operator and delim tokens. Value reconstruction
+      in CssParser.parse preserves these tokens so rgb(255, 0, 0), calc(...),
+      hex colors, etc. round-trip correctly.
+    - Fixed: HTTP callbacks are now invoked under pcall so a user callback
+      error cannot crash the calling thread.
+    - Fixed: cacheSet correctly handles maxCacheEntries = 0 (disables caching)
+      and avoids infinite eviction loops.
+    - Fixed: Configure() rejects non-integer values for entry/byte limits.
+    - Improved: script/style end-tag scanner tolerates optional whitespace
+      before the final '>'.
+    - Bumped version to 1.1.0.
 
     Changelog (1.0.1):
     - Fixed: <!DOCTYPE html> (and any <!...> declaration) was tokenized as a
@@ -51,7 +76,7 @@
 ]]
 
 local Luanium = {
-    _VERSION = "1.0.1",
+    _VERSION = "1.1.0",
     _NAME = "Luanium",
 }
 
@@ -164,6 +189,10 @@ end
 
 local function cacheSet(kind, key, value, size)
     if not DEFAULTS.allowCache then return end
+    -- maxCacheEntries = 0 (or negative) means "do not store anything".
+    if DEFAULTS.maxCacheEntries <= 0 or DEFAULTS.maxCacheBytes <= 0 then
+        return
+    end
     size = size or (isString(value) and #value or 256)
     if size > DEFAULTS.maxCacheBytes then return end
 
@@ -393,7 +422,11 @@ local function doRequest(method, url, body, options, callback)
             metadata = extra or {},
         })
         if isFunction(callback) then
-            callback(res)
+            local okCb, cbErr = pcall(callback, res)
+            if not okCb then
+                -- Callback errors must not escape into the library caller.
+                warn("[Luanium.HTTP] callback error: " .. tostring(cbErr))
+            end
         end
         return res
     end
@@ -421,7 +454,12 @@ local function doRequest(method, url, body, options, callback)
                     fromCache = true,
                 },
             })
-            if isFunction(callback) then callback(res) end
+            if isFunction(callback) then
+                local okCb, cbErr = pcall(callback, res)
+                if not okCb then
+                    warn("[Luanium.HTTP] callback error: " .. tostring(cbErr))
+                end
+            end
             return res
         end
     end
@@ -495,7 +533,12 @@ local function doRequest(method, url, body, options, callback)
             fromCache = false,
         },
     })
-    if isFunction(callback) then callback(res) end
+    if isFunction(callback) then
+        local okCb, cbErr = pcall(callback, res)
+        if not okCb then
+            warn("[Luanium.HTTP] callback error: " .. tostring(cbErr))
+        end
+    end
     return res
 end
 
@@ -773,6 +816,8 @@ function HtmlParser.tokenize(source)
                 -- matching end tag (case-insensitively) and emit everything
                 -- up to it as a single text token.
                 if not selfClosing and (tagName == "script" or tagName == "style") then
+                    -- Scan for the matching end tag case-insensitively. Optional
+                    -- whitespace is allowed between the tag name and the final '>'.
                     local closeTag = "</" .. tagName
                     local rawLine, rawCol = lex.line(), lex.col()
                     local raw = ""
@@ -784,7 +829,22 @@ function HtmlParser.tokenize(source)
                                 break
                             end
                         end
-                        if isCloseTag then break end
+                        if isCloseTag then
+                            -- Look ahead past the name for optional whitespace then '>'
+                            local look = #closeTag
+                            while true do
+                                local ch = lex.peek(look)
+                                if ch == " " or ch == "\t" or ch == "\n" or ch == "\r" then
+                                    look = look + 1
+                                else
+                                    break
+                                end
+                            end
+                            if lex.peek(look) == ">" then
+                                break -- real end tag
+                            end
+                            -- Not a real end tag (e.g. "</script" inside a string without '>')
+                        end
                         raw = raw .. lex.advance()
                     end
                     if raw ~= "" then
@@ -908,6 +968,12 @@ function CssParser.tokenize(source)
         elseif c == "}" then
             lex.advance()
             table.insert(tokens, { type = "rbrace", line = startLine, column = startCol })
+        elseif c == "(" then
+            lex.advance()
+            table.insert(tokens, { type = "lparen", line = startLine, column = startCol })
+        elseif c == ")" then
+            lex.advance()
+            table.insert(tokens, { type = "rparen", line = startLine, column = startCol })
         elseif c == ":" then
             lex.advance()
             table.insert(tokens, { type = "colon", line = startLine, column = startCol })
@@ -917,6 +983,19 @@ function CssParser.tokenize(source)
         elseif c == "," then
             lex.advance()
             table.insert(tokens, { type = "comma", line = startLine, column = startCol })
+        elseif c == "#" then
+            -- hash token (id selector or hex color)
+            lex.advance()
+            local buf = "#"
+            while not lex.eof() do
+                local ch = lex.peek()
+                if not ((ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "f") or (ch >= "A" and ch <= "F")
+                    or (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or ch == "-" or ch == "_") then
+                    break
+                end
+                buf = buf .. lex.advance()
+            end
+            table.insert(tokens, { type = "hash", value = buf, line = startLine, column = startCol })
         elseif c == '"' or c == "'" then
             local q = lex.advance()
             local buf = ""
@@ -929,24 +1008,63 @@ function CssParser.tokenize(source)
                 end
             end
             if lex.peek() == q then lex.advance() end
-            table.insert(tokens, { type = "string", value = buf, line = startLine, column = startCol })
-        else
+            table.insert(tokens, { type = "string", value = buf, quote = q, line = startLine, column = startCol })
+        elseif (c >= "0" and c <= "9") or (c == "." and lex.peek(1) >= "0" and lex.peek(1) <= "9")
+            or ((c == "+" or c == "-") and ((lex.peek(1) >= "0" and lex.peek(1) <= "9") or (lex.peek(1) == "." and lex.peek(2) >= "0" and lex.peek(2) <= "9"))) then
+            -- number / dimension / percentage
+            local buf = ""
+            if c == "+" or c == "-" then buf = buf .. lex.advance() end
+            while not lex.eof() do
+                local ch = lex.peek()
+                if (ch >= "0" and ch <= "9") or ch == "." then
+                    buf = buf .. lex.advance()
+                else
+                    break
+                end
+            end
+            -- optional unit or %
+            local unit = ""
+            if lex.peek() == "%" then
+                unit = lex.advance()
+            else
+                while not lex.eof() do
+                    local ch = lex.peek()
+                    if (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or ch == "-" or ch == "_" then
+                        unit = unit .. lex.advance()
+                    else
+                        break
+                    end
+                end
+            end
+            if unit == "%" then
+                table.insert(tokens, { type = "percentage", value = buf .. unit, line = startLine, column = startCol })
+            elseif unit ~= "" then
+                table.insert(tokens, { type = "dimension", value = buf .. unit, number = buf, unit = unit, line = startLine, column = startCol })
+            else
+                table.insert(tokens, { type = "number", value = buf, line = startLine, column = startCol })
+            end
+        elseif (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or c == "_" or c == "-" then
+            -- ident or function
             local buf = ""
             while not lex.eof() do
                 local ch = lex.peek()
-                if ch == "{" or ch == "}" or ch == ":" or ch == ";" or ch == "," or ch == '"' or ch == "'"
-                    or ch == " " or ch == "\t" or ch == "\n" or ch == "\r"
-                    or (ch == "/" and lex.peek(1) == "*") then
+                if (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9")
+                    or ch == "-" or ch == "_" then
+                    buf = buf .. lex.advance()
+                else
                     break
                 end
-                buf = buf .. lex.advance()
             end
-            if buf ~= "" then
-                table.insert(tokens, { type = "ident", value = buf, line = startLine, column = startCol })
+            -- function name if followed by (
+            if lex.peek() == "(" then
+                table.insert(tokens, { type = "function", value = buf, line = startLine, column = startCol })
             else
-                -- skip unknown char
-                lex.advance()
+                table.insert(tokens, { type = "ident", value = buf, line = startLine, column = startCol })
             end
+        else
+            -- operator / delim (keep so values are not destroyed)
+            local op = lex.advance()
+            table.insert(tokens, { type = "delim", value = op, line = startLine, column = startCol })
         end
     end
     return tokens
@@ -960,6 +1078,28 @@ function CssParser.parse(source)
 
     local function peek() return tokens[i] end
     local function nextTok() local t = tokens[i]; i = i + 1; return t end
+
+    -- Reconstruct a CSS value from tokens without dropping numbers, parens, commas, etc.
+    local function tokenToText(t)
+        if t.type == "string" then
+            local q = t.quote or '"'
+            return q .. (t.value or "") .. q
+        elseif t.type == "function" then
+            return (t.value or "") .. "("
+        elseif t.type == "lparen" then
+            return "("
+        elseif t.type == "rparen" then
+            return ")"
+        elseif t.type == "comma" then
+            return ","
+        elseif t.type == "colon" then
+            return ":"
+        elseif t.type == "hash" or t.type == "number" or t.type == "dimension"
+            or t.type == "percentage" or t.type == "ident" or t.type == "delim" then
+            return t.value or ""
+        end
+        return t.value or ""
+    end
 
     while i <= #tokens do
         while peek() and peek().type == "comment" do nextTok() end
@@ -975,17 +1115,23 @@ function CssParser.parse(source)
         local sel = ""
         while peek() and peek().type ~= "lbrace" do
             local t = nextTok()
-            if t.type == "ident" or t.type == "string" then
-                if sel ~= "" and string.sub(sel, -1) ~= ":" then sel = sel .. " " end
-                sel = sel .. t.value
+            if t.type == "ident" or t.type == "string" or t.type == "hash"
+                or t.type == "number" or t.type == "dimension" or t.type == "percentage"
+                or t.type == "function" or t.type == "delim" then
+                if sel ~= "" and string.sub(sel, -1) ~= ":" and string.sub(sel, -1) ~= "(" then
+                    sel = sel .. " "
+                end
+                sel = sel .. tokenToText(t)
             elseif t.type == "colon" then
                 sel = sel .. ":"
             elseif t.type == "comma" then
                 if sel ~= "" then table.insert(selectors, sel); sel = "" end
+            elseif t.type == "lparen" or t.type == "rparen" then
+                sel = sel .. tokenToText(t)
             elseif t.type == "comment" then
                 -- skip
             else
-                -- include punctuation-like idents already handled
+                -- ignore unexpected tokens in selector
             end
         end
         if sel ~= "" then table.insert(selectors, sel) end
@@ -1021,13 +1167,29 @@ function CssParser.parse(source)
             local valueParts = {}
             while peek() and peek().type ~= "semicolon" and peek().type ~= "rbrace" do
                 local vt = nextTok()
-                if vt.type == "ident" or vt.type == "string" then
-                    table.insert(valueParts, vt.value)
-                elseif vt.type == "comment" then
+                if vt.type == "comment" then
                     -- skip
+                else
+                    table.insert(valueParts, tokenToText(vt))
                 end
             end
-            local value = table.concat(valueParts, " ")
+            -- Join with minimal spacing: no space before/after ( ) , and after function name
+            local value = ""
+            for vi, part in ipairs(valueParts) do
+                if vi > 1 then
+                    local prev = valueParts[vi - 1]
+                    local needSpace = true
+                    if part == ")" or part == "," or prev == "(" or prev == "," then
+                        needSpace = false
+                    elseif string.sub(prev, -1) == "(" then
+                        needSpace = false
+                    end
+                    if needSpace then
+                        value = value .. " "
+                    end
+                end
+                value = value .. part
+            end
             table.insert(declarations, { property = prop, value = value, line = propTok.line, column = propTok.column })
 
             if peek() and peek().type == "semicolon" then nextTok() end
@@ -1051,7 +1213,207 @@ end
 
 local Json = {}
 
+-- Pure-Luau JSON decoder (fallback when HttpService is unavailable).
+-- Supports objects, arrays, strings, numbers, true/false/null.
+-- Returns: ok, value_or_errorMessage [, line, column]
+local function jsonDecodePure(source)
+    local s = source
+    local i = 1
+    local len = #s
+    local line, col = 1, 1
+
+    local function peek(n)
+        n = n or 0
+        return string.sub(s, i + n, i + n)
+    end
+    local function advance()
+        local c = string.sub(s, i, i)
+        i = i + 1
+        if c == "\n" then line = line + 1; col = 1 else col = col + 1 end
+        return c
+    end
+    local function skipWs()
+        while i <= len do
+            local c = peek()
+            if c == " " or c == "\t" or c == "\r" or c == "\n" then
+                advance()
+            else
+                break
+            end
+        end
+    end
+    local function err(msg)
+        return false, msg .. " at " .. line .. ":" .. col, line, col
+    end
+
+    local parseValue -- forward decl
+
+    local function parseString()
+        if peek() ~= '"' then return err("Expected '\"'") end
+        advance()
+        local parts = {}
+        while i <= len do
+            local c = peek()
+            if c == '"' then
+                advance()
+                return true, table.concat(parts)
+            elseif c == "\\" then
+                advance()
+                local e = peek()
+                if e == '"' or e == "\\" or e == "/" then
+                    table.insert(parts, e); advance()
+                elseif e == "b" then table.insert(parts, "\b"); advance()
+                elseif e == "f" then table.insert(parts, "\f"); advance()
+                elseif e == "n" then table.insert(parts, "\n"); advance()
+                elseif e == "r" then table.insert(parts, "\r"); advance()
+                elseif e == "t" then table.insert(parts, "\t"); advance()
+                elseif e == "u" then
+                    advance()
+                    local hex = string.sub(s, i, i + 3)
+                    if #hex < 4 or not string.match(hex, "^%x%x%x%x$") then
+                        return err("Invalid unicode escape")
+                    end
+                    local code = tonumber(hex, 16)
+                    -- Basic BMP only (Luau has no full UTF-8 encode helper here)
+                    if code < 128 then
+                        table.insert(parts, string.char(code))
+                    elseif code < 2048 then
+                        table.insert(parts, string.char(192 + math.floor(code / 64), 128 + (code % 64)))
+                    else
+                        table.insert(parts, string.char(
+                            224 + math.floor(code / 4096),
+                            128 + math.floor((code % 4096) / 64),
+                            128 + (code % 64)
+                        ))
+                    end
+                    for _ = 1, 4 do advance() end
+                else
+                    return err("Invalid escape \\" .. tostring(e))
+                end
+            elseif c == "" then
+                return err("Unterminated string")
+            elseif string.byte(c) < 32 then
+                return err("Unescaped control character in string")
+            else
+                table.insert(parts, c)
+                advance()
+            end
+        end
+        return err("Unterminated string")
+    end
+
+    local function parseNumber()
+        local start = i
+        if peek() == "-" then advance() end
+        if peek() == "0" then
+            advance()
+        elseif peek() >= "1" and peek() <= "9" then
+            while peek() >= "0" and peek() <= "9" do advance() end
+        else
+            return err("Invalid number")
+        end
+        if peek() == "." then
+            advance()
+            if not (peek() >= "0" and peek() <= "9") then return err("Invalid number fraction") end
+            while peek() >= "0" and peek() <= "9" do advance() end
+        end
+        if peek() == "e" or peek() == "E" then
+            advance()
+            if peek() == "+" or peek() == "-" then advance() end
+            if not (peek() >= "0" and peek() <= "9") then return err("Invalid number exponent") end
+            while peek() >= "0" and peek() <= "9" do advance() end
+        end
+        local numStr = string.sub(s, start, i - 1)
+        local n = tonumber(numStr)
+        if not n then return err("Invalid number value") end
+        return true, n
+    end
+
+    local function parseArray()
+        advance() -- [
+        skipWs()
+        local arr = {}
+        if peek() == "]" then advance(); return true, arr end
+        while true do
+            local ok, v, l, c = parseValue()
+            if not ok then return false, v, l, c end
+            table.insert(arr, v)
+            skipWs()
+            if peek() == "," then
+                advance(); skipWs()
+            elseif peek() == "]" then
+                advance(); return true, arr
+            else
+                return err("Expected ',' or ']' in array")
+            end
+        end
+    end
+
+    local function parseObject()
+        advance() -- {
+        skipWs()
+        local obj = {}
+        if peek() == "}" then advance(); return true, obj end
+        while true do
+            if peek() ~= '"' then return err("Expected string key") end
+            local ok, key, l, c = parseString()
+            if not ok then return false, key, l, c end
+            skipWs()
+            if peek() ~= ":" then return err("Expected ':' after key") end
+            advance()
+            skipWs()
+            local ok2, val, l2, c2 = parseValue()
+            if not ok2 then return false, val, l2, c2 end
+            obj[key] = val
+            skipWs()
+            if peek() == "," then
+                advance(); skipWs()
+            elseif peek() == "}" then
+                advance(); return true, obj
+            else
+                return err("Expected ',' or '}' in object")
+            end
+        end
+    end
+
+    parseValue = function()
+        skipWs()
+        local c = peek()
+        if c == '"' then return parseString()
+        elseif c == "{" then return parseObject()
+        elseif c == "[" then return parseArray()
+        elseif c == "t" and string.sub(s, i, i + 3) == "true" then
+            for _ = 1, 4 do advance() end
+            return true, true
+        elseif c == "f" and string.sub(s, i, i + 4) == "false" then
+            for _ = 1, 5 do advance() end
+            return true, false
+        elseif c == "n" and string.sub(s, i, i + 3) == "null" then
+            for _ = 1, 4 do advance() end
+            return true, nil
+        elseif c == "-" or (c >= "0" and c <= "9") then
+            return parseNumber()
+        elseif c == "" then
+            return err("Unexpected end of input")
+        else
+            return err("Unexpected character '" .. c .. "'")
+        end
+    end
+
+    local ok, value, l, c = parseValue()
+    if not ok then return false, value, l, c end
+    skipWs()
+    if i <= len then
+        return false, "Trailing content after JSON value at " .. line .. ":" .. col, line, col
+    end
+    return true, value
+end
+
 function Json.parse(source)
+    if not isString(source) then
+        return false, "JSON source must be a string"
+    end
+    -- Prefer HttpService when available (faster / battle-tested)
     if game and game.GetService then
         local ok, hs = pcall(function() return game:GetService("HttpService") end)
         if ok and hs and isFunction(hs.JSONDecode) then
@@ -1059,15 +1421,48 @@ function Json.parse(source)
             if ok2 then
                 return true, result
             else
-                return false, tostring(result)
+                -- Fall through to pure decoder for better error position when possible
+                local ok3, val, line, col = jsonDecodePure(source)
+                if ok3 then return true, val end
+                return false, tostring(result) .. (line and (" (approx " .. line .. ":" .. col .. ")") or "")
             end
         end
     end
-    -- Extremely minimal fallback: only accept empty object/array
-    local t = string.match(source, "^%s*(.-)%s*$")
-    if t == "{}" then return true, {} end
-    if t == "[]" then return true, {} end
-    return false, "JSONDecode unavailable and source is not empty object/array (full JSON requires HttpService)"
+    local ok, val, line, col = jsonDecodePure(source)
+    if ok then return true, val end
+    return false, val
+end
+
+local function jsonEscapeString(s)
+    -- Full JSON string escaping (RFC 8259).
+    local parts = {}
+    local i = 1
+    local len = #s
+    while i <= len do
+        local c = string.sub(s, i, i)
+        local b = string.byte(c)
+        if c == '"' then
+            table.insert(parts, '\\"')
+        elseif c == '\\' then
+            table.insert(parts, '\\\\')
+        elseif c == '\b' then
+            table.insert(parts, '\\b')
+        elseif c == '\f' then
+            table.insert(parts, '\\f')
+        elseif c == '\n' then
+            table.insert(parts, '\\n')
+        elseif c == '\r' then
+            table.insert(parts, '\\r')
+        elseif c == '\t' then
+            table.insert(parts, '\\t')
+        elseif b < 32 then
+            table.insert(parts, string.format('\\u%04x', b))
+        else
+            table.insert(parts, c)
+        end
+        i = i + 1
+    end
+    return table.concat(parts)
 end
 
 function Json.serialize(value)
@@ -1081,9 +1476,13 @@ function Json.serialize(value)
     end
     if value == nil then return true, "null" end
     if type(value) == "boolean" then return true, value and "true" or "false" end
-    if type(value) == "number" then return true, tostring(value) end
+    if type(value) == "number" then
+        if value ~= value then return false, "NaN is not valid JSON" end
+        if value == math.huge or value == -math.huge then return false, "Infinity is not valid JSON" end
+        return true, tostring(value)
+    end
     if type(value) == "string" then
-        return true, '"' .. string.gsub(value, '"', '\\"') .. '"'
+        return true, '"' .. jsonEscapeString(value) .. '"'
     end
     if type(value) == "table" then
         -- Array detection: keys must form the dense sequence 1..n. Checking
@@ -1152,14 +1551,17 @@ local function unavailableBackend(lang, stage)
 end
 
 local function syntaxCheckJsLike(source, lang)
-    -- Very lightweight structural checks only; NOT a real JS parser.
+    -- Structural checks with proper bracket-type matching.
+    -- Still NOT a full JS parser (no ASI, no regex literal disambiguation, etc.).
     local diagnostics = {}
     local warnings = {}
-    local depth = 0
+    local stack = {}          -- stack of {char, line, col}
     local inStr = nil
     local line, col = 1, 1
     local i = 1
     local len = #source
+    local matching = { [')'] = '(', [']'] = '[', ['}'] = '{' }
+    local openers = { ['('] = true, ['['] = true, ['{'] = true }
 
     while i <= len do
         local c = string.sub(source, i, i)
@@ -1172,6 +1574,8 @@ local function syntaxCheckJsLike(source, lang)
                 i = i + 1
                 col = col + 1
             elseif c == "\n" then
+                -- Template literals may contain newlines; other quotes should not,
+                -- but we stay lenient and just track position.
                 line = line + 1
                 col = 1
                 i = i + 1
@@ -1193,15 +1597,23 @@ local function syntaxCheckJsLike(source, lang)
                     i = i + 1
                 end
                 i = i + 2
-            elseif c == "{" or c == "(" or c == "[" then
-                depth = depth + 1
+            elseif openers[c] then
+                table.insert(stack, { char = c, line = line, column = col })
                 i = i + 1
                 col = col + 1
-            elseif c == "}" or c == ")" or c == "]" then
-                depth = depth - 1
-                if depth < 0 then
-                    addDiagnostic(diagnostics, "error", "Unmatched closing bracket", line, col)
-                    depth = 0
+            elseif matching[c] then
+                local expected = matching[c]
+                if #stack == 0 then
+                    addDiagnostic(diagnostics, "error", "Unmatched closing '" .. c .. "'", line, col)
+                else
+                    local top = stack[#stack]
+                    if top.char ~= expected then
+                        addDiagnostic(diagnostics, "error",
+                            "Mismatched bracket: expected closing for '" .. top.char ..
+                            "' (opened at " .. top.line .. ":" .. top.column .. ") but found '" .. c .. "'",
+                            line, col)
+                    end
+                    table.remove(stack)
                 end
                 i = i + 1
                 col = col + 1
@@ -1215,8 +1627,10 @@ local function syntaxCheckJsLike(source, lang)
             end
         end
     end
-    if depth > 0 then
-        addDiagnostic(diagnostics, "error", "Unclosed brackets (depth=" .. depth .. ")", line, col)
+    for _, open in ipairs(stack) do
+        addDiagnostic(diagnostics, "error",
+            "Unclosed '" .. open.char .. "' (opened at " .. open.line .. ":" .. open.column .. ")",
+            line, col)
     end
     if inStr then
         addDiagnostic(diagnostics, "error", "Unterminated string literal", line, col)
@@ -1231,9 +1645,290 @@ local function syntaxCheckJsLike(source, lang)
         diagnostics = diagnostics,
         warnings = warnings,
         error = success and nil or { code = "SYNTAX_ERROR", message = "Basic structural validation failed" },
-        metadata = { note = "Lightweight bracket/string check only; not a full " .. lang .. " parser" },
+        metadata = { note = "Stack-based bracket/string check only; not a full " .. lang .. " parser" },
     })
 end
+
+--------------------------------------------------------------------------------
+-- Diagnostic Engine
+--------------------------------------------------------------------------------
+
+local Diagnostics = {}
+
+function Diagnostics.new()
+    return {
+        items = {},
+        errorCount = 0,
+        warningCount = 0,
+        infoCount = 0,
+    }
+end
+
+function Diagnostics:add(list, severity, message, line, column, code)
+    list = list or Diagnostics.new()
+    local sev = severity or "error"
+    table.insert(list.items or list, {
+        severity = sev,
+        message = tostring(message or ""),
+        line = line,
+        column = column,
+        code = code,
+    })
+    if list.errorCount ~= nil then
+        if sev == "error" then list.errorCount = list.errorCount + 1
+        elseif sev == "warning" then list.warningCount = list.warningCount + 1
+        else list.infoCount = list.infoCount + 1 end
+    end
+    return list
+end
+
+function Diagnostics.merge(target, source)
+    target = target or {}
+    if not source then return target end
+    local src = source.items or source
+    for _, d in ipairs(src) do
+        table.insert(target, d)
+    end
+    return target
+end
+
+function Diagnostics.summary(list)
+    local errors, warnings, infos = 0, 0, 0
+    local items = (list and list.items) or list or {}
+    for _, d in ipairs(items) do
+        if d.severity == "error" then errors = errors + 1
+        elseif d.severity == "warning" then warnings = warnings + 1
+        else infos = infos + 1 end
+    end
+    return {
+        total = #items,
+        errors = errors,
+        warnings = warnings,
+        infos = infos,
+        ok = errors == 0,
+    }
+end
+
+function Diagnostics.format(list, opts)
+    opts = opts or {}
+    local items = (list and list.items) or list or {}
+    local lines = {}
+    for _, d in ipairs(items) do
+        local loc = ""
+        if d.line then
+            loc = tostring(d.line)
+            if d.column then loc = loc .. ":" .. tostring(d.column) end
+            loc = loc .. ": "
+        end
+        local code = d.code and (" [" .. d.code .. "]") or ""
+        table.insert(lines, string.upper(d.severity or "error") .. " " .. loc .. (d.message or "") .. code)
+    end
+    if opts.asString then
+        return table.concat(lines, "\n")
+    end
+    return lines
+end
+
+Luanium.Diagnostics = Diagnostics
+
+--------------------------------------------------------------------------------
+-- AST Engine (walk / inspect / count)
+--------------------------------------------------------------------------------
+
+local AST = {}
+
+function AST.walk(node, visitor, depth)
+    if not isTable(node) then return end
+    depth = depth or 0
+    if isFunction(visitor) then
+        local cont = visitor(node, depth)
+        if cont == false then return end
+    end
+    if isTable(node.children) then
+        for _, child in ipairs(node.children) do
+            AST.walk(child, visitor, depth + 1)
+        end
+    end
+    if isTable(node.rules) then -- CSS stylesheet
+        for _, rule in ipairs(node.rules) do
+            AST.walk(rule, visitor, depth + 1)
+        end
+    end
+    if isTable(node.declarations) then
+        for _, decl in ipairs(node.declarations) do
+            AST.walk(decl, visitor, depth + 1)
+        end
+    end
+    if isTable(node.ast) then
+        AST.walk(node.ast, visitor, depth + 1)
+    end
+end
+
+function AST.count(node)
+    local counts = { nodes = 0, elements = 0, text = 0, comments = 0, rules = 0, other = 0 }
+    AST.walk(node, function(n)
+        counts.nodes = counts.nodes + 1
+        local t = n.type
+        if t == "element" then counts.elements = counts.elements + 1
+        elseif t == "text" then counts.text = counts.text + 1
+        elseif t == "comment" then counts.comments = counts.comments + 1
+        elseif t == "rule" then counts.rules = counts.rules + 1
+        else counts.other = counts.other + 1 end
+    end)
+    return counts
+end
+
+function AST.find(node, predicate)
+    local results = {}
+    AST.walk(node, function(n)
+        if predicate(n) then table.insert(results, n) end
+    end)
+    return results
+end
+
+function AST.findByName(node, name)
+    name = string.lower(tostring(name or ""))
+    return AST.find(node, function(n)
+        return n.type == "element" and n.name == name
+    end)
+end
+
+Luanium.AST = AST
+
+--------------------------------------------------------------------------------
+-- Mini Formatter / Minifier (HTML-ish text, CSS, JSON)
+--------------------------------------------------------------------------------
+
+local Format = {}
+
+function Format.json(value, pretty)
+    local ok, encoded
+    if pretty then
+        -- Prefer HttpService for pretty if available; otherwise compact + manual indent is heavy,
+        -- so we emit compact then note.
+        ok, encoded = Json.serialize(value)
+        if not ok then return false, encoded end
+        return true, encoded
+    else
+        ok, encoded = Json.serialize(value)
+        return ok, encoded
+    end
+end
+
+function Format.minifyCss(source)
+    if not isString(source) then return false, "source must be a string" end
+    -- Strip comments and collapse whitespace outside strings
+    local out = {}
+    local i, len = 1, #source
+    local inStr = nil
+    while i <= len do
+        local c = string.sub(source, i, i)
+        if inStr then
+            table.insert(out, c)
+            if c == "\\" and i < len then
+                table.insert(out, string.sub(source, i + 1, i + 1))
+                i = i + 2
+            elseif c == inStr then
+                inStr = nil
+                i = i + 1
+            else
+                i = i + 1
+            end
+        else
+            if c == '"' or c == "'" then
+                inStr = c
+                table.insert(out, c)
+                i = i + 1
+            elseif c == "/" and string.sub(source, i + 1, i + 1) == "*" then
+                i = i + 2
+                while i <= len and not (string.sub(source, i, i + 1) == "*/") do i = i + 1 end
+                i = i + 2
+            elseif c == " " or c == "	" or c == "
+" or c == "" then
+                -- keep single space only when needed between ident-like chars
+                local prev = out[#out]
+                local nextc = string.sub(source, i + 1, i + 1)
+                if prev and nextc ~= "" and string.match(prev, "[%w%-%_]") and string.match(nextc, "[%w%-%_]") then
+                    table.insert(out, " ")
+                end
+                i = i + 1
+            else
+                table.insert(out, c)
+                i = i + 1
+            end
+        end
+    end
+    return true, table.concat(out)
+end
+
+function Format.minifyHtml(source)
+    if not isString(source) then return false, "source must be a string" end
+    -- Conservative whitespace collapse: remove runs of whitespace between tags,
+    -- leave content inside tags alone. Does not touch script/style bodies
+    -- beyond what the simple scan sees (good enough for static markup).
+    local out = {}
+    local i, len = 1, #source
+    local inTag = false
+    local inSpecial = nil -- "script" | "style"
+    while i <= len do
+        local c = string.sub(source, i, i)
+        if inSpecial then
+            table.insert(out, c)
+            local close = "</" .. inSpecial
+            if string.lower(string.sub(source, i, i + #close - 1)) == close then
+                inSpecial = nil
+            end
+            i = i + 1
+        elseif inTag then
+            table.insert(out, c)
+            if c == ">" then
+                inTag = false
+            end
+            i = i + 1
+        else
+            if c == "<" then
+                -- peek tag name
+                local j = i + 1
+                local name = ""
+                if string.sub(source, j, j) == "/" then j = j + 1 end
+                while j <= len do
+                    local ch = string.sub(source, j, j)
+                    if not ((ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or ch == "-" or ch == "!") then break end
+                    name = name .. ch
+                    j = j + 1
+                end
+                local lname = string.lower(name)
+                if lname == "script" or lname == "style" then
+                    inSpecial = lname
+                end
+                inTag = true
+                table.insert(out, c)
+                i = i + 1
+            elseif c == " " or c == "	" or c == "
+" or c == "" then
+                -- skip consecutive whitespace in text nodes; keep one space if between words
+                local prev = out[#out]
+                local k = i
+                while k <= len do
+                    local ch = string.sub(source, k, k)
+                    if ch == " " or ch == "	" or ch == "
+" or ch == "" then k = k + 1 else break end
+                end
+                local nextc = string.sub(source, k, k)
+                if prev and nextc ~= "" and nextc ~= "<" and string.match(prev, "%S") then
+                    table.insert(out, " ")
+                end
+                i = k
+            else
+                table.insert(out, c)
+                i = i + 1
+            end
+        end
+    end
+    return true, table.concat(out)
+end
+
+Luanium.Format = Format
 
 --------------------------------------------------------------------------------
 -- Plugin system
@@ -1675,13 +2370,13 @@ function Luanium:GetLanguages()
             id = "javascript",
             name = "JavaScript",
             capabilities = { detect = true, parse = false, transform = false, compile = false },
-            notes = "Structural bracket/string check only. Full parse requires plugin or remote backend.",
+            notes = "Stack-based bracket/string check (type-aware). Full parse requires plugin or remote backend.",
         },
         {
             id = "typescript",
             name = "TypeScript",
             capabilities = { detect = true, parse = false, transform = false, compile = false },
-            notes = "Detection heuristic + structural check. No TS compiler.",
+            notes = "Detection heuristic + stack-based structural check. No TS compiler.",
         },
         {
             id = "jsx",
@@ -1764,6 +2459,10 @@ function Luanium:GetCapabilities()
             maxSourceBytes = DEFAULTS.maxSourceBytes,
             maxResponseBytes = DEFAULTS.maxResponseBytes,
             maxRequestsPerSession = DEFAULTS.maxRequestsPerSession,
+            diagnosticsEngine = true,
+            astEngine = true,
+            jsonPureFallback = true,
+            formatMinify = true,
         },
         limitations = {
             "No automatic execution of fetched or compiled source",
@@ -1801,8 +2500,16 @@ function Luanium:Configure(options)
     end
     for _, key in ipairs(CONFIGURABLE_NUMERIC_KEYS) do
         local v = options[key]
-        if v ~= nil and (not isNumber(v) or v < 0) then
-            return false, key .. " must be a non-negative number"
+        if v ~= nil then
+            if not isNumber(v) or v < 0 then
+                return false, key .. " must be a non-negative number"
+            end
+            -- Entry/byte limits should be whole numbers
+            if (key == "maxCacheEntries" or key == "maxRequestsPerSession"
+                or key == "maxSourceBytes" or key == "maxResponseBytes" or key == "maxCacheBytes")
+                and v ~= math.floor(v) then
+                return false, key .. " must be an integer"
+            end
         end
     end
     for _, key in ipairs(CONFIGURABLE_BOOLEAN_KEYS) do
@@ -1846,7 +2553,12 @@ function Luanium:Fetch(url, options, callback)
             stage = "fetch",
             error = { code = "FETCH_DISABLED", message = "Remote fetch is disabled" },
         })
-        if isFunction(callback) then callback(res) end
+        if isFunction(callback) then
+        local okCb, cbErr = pcall(callback, res)
+        if not okCb then
+            warn("[Luanium] callback error: " .. tostring(cbErr))
+        end
+    end
         return res
     end
     local httpRes = HTTP:Get(url, options)
@@ -1863,7 +2575,12 @@ function Luanium:Parse(config, callback)
             stage = "parse",
             error = { code = "INVALID_CONFIG", message = "config must be a table" },
         })
-        if isFunction(callback) then callback(res) end
+        if isFunction(callback) then
+        local okCb, cbErr = pcall(callback, res)
+        if not okCb then
+            warn("[Luanium] callback error: " .. tostring(cbErr))
+        end
+    end
         return res
     end
     local language = config.language
@@ -1872,7 +2589,12 @@ function Luanium:Parse(config, callback)
         language = det.language
     end
     local res = stageParse(config, language)
-    if isFunction(callback) then callback(res) end
+    if isFunction(callback) then
+        local okCb, cbErr = pcall(callback, res)
+        if not okCb then
+            warn("[Luanium] callback error: " .. tostring(cbErr))
+        end
+    end
     return res
 end
 
@@ -1883,7 +2605,12 @@ function Luanium:Transform(config, callback)
             stage = "transform",
             error = { code = "INVALID_CONFIG", message = "config must be a table" },
         })
-        if isFunction(callback) then callback(res) end
+        if isFunction(callback) then
+        local okCb, cbErr = pcall(callback, res)
+        if not okCb then
+            warn("[Luanium] callback error: " .. tostring(cbErr))
+        end
+    end
         return res
     end
     local language = config.language
@@ -1893,7 +2620,12 @@ function Luanium:Transform(config, callback)
     end
     local parsed = stageParse(config, language)
     local res = stageTransform(config, language, parsed)
-    if isFunction(callback) then callback(res) end
+    if isFunction(callback) then
+        local okCb, cbErr = pcall(callback, res)
+        if not okCb then
+            warn("[Luanium] callback error: " .. tostring(cbErr))
+        end
+    end
     return res
 end
 
@@ -1904,7 +2636,12 @@ function Luanium:Validate(config, callback)
             stage = "validate",
             error = { code = "INVALID_CONFIG", message = "config must be a table" },
         })
-        if isFunction(callback) then callback(res) end
+        if isFunction(callback) then
+        local okCb, cbErr = pcall(callback, res)
+        if not okCb then
+            warn("[Luanium] callback error: " .. tostring(cbErr))
+        end
+    end
         return res
     end
     local language = config.language
@@ -1925,11 +2662,21 @@ function Luanium:Validate(config, callback)
             error = parsed.error,
             metadata = parsed.metadata,
         })
-        if isFunction(callback) then callback(res) end
+        if isFunction(callback) then
+        local okCb, cbErr = pcall(callback, res)
+        if not okCb then
+            warn("[Luanium] callback error: " .. tostring(cbErr))
+        end
+    end
         return res
     elseif language == "javascript" or language == "typescript" or language == "jsx" or language == "tsx" then
         local res = syntaxCheckJsLike(config.source or "", language)
-        if isFunction(callback) then callback(res) end
+        if isFunction(callback) then
+        local okCb, cbErr = pcall(callback, res)
+        if not okCb then
+            warn("[Luanium] callback error: " .. tostring(cbErr))
+        end
+    end
         return res
     else
         local res = makeResult({
@@ -1938,7 +2685,12 @@ function Luanium:Validate(config, callback)
             stage = "validate",
             error = { code = "VALIDATOR_UNAVAILABLE", message = "No validator for language '" .. tostring(language) .. "'" },
         })
-        if isFunction(callback) then callback(res) end
+        if isFunction(callback) then
+        local okCb, cbErr = pcall(callback, res)
+        if not okCb then
+            warn("[Luanium] callback error: " .. tostring(cbErr))
+        end
+    end
         return res
     end
 end
@@ -1950,11 +2702,21 @@ function Luanium:Compile(config, callback)
             stage = "compile",
             error = { code = "INVALID_CONFIG", message = "config must be a table with .source string" },
         })
-        if isFunction(callback) then callback(res) end
+        if isFunction(callback) then
+        local okCb, cbErr = pcall(callback, res)
+        if not okCb then
+            warn("[Luanium] callback error: " .. tostring(cbErr))
+        end
+    end
         return res
     end
     local res = stageCompile(config)
-    if isFunction(callback) then callback(res) end
+    if isFunction(callback) then
+        local okCb, cbErr = pcall(callback, res)
+        if not okCb then
+            warn("[Luanium] callback error: " .. tostring(cbErr))
+        end
+    end
     return res
 end
 
