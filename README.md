@@ -1,10 +1,10 @@
 # Luanium
 
-**Luanium** is a minimal Universal Web Compiler Framework written in pure Luau for Roblox executor environments. It provides HTTP transport adapters, a callback-based compile pipeline, parsers for HTML / CSS / JSON, language detection, a plugin registry, resource limits, and small helper engines (Diagnostics, AST, Format).
+**Luanium** is a minimal Universal Web Compiler Framework written in pure Luau for Roblox executor environments. It provides HTTP transport adapters, a callback-based compile pipeline, parsers for HTML / CSS / JSON, language detection, a plugin registry, resource limits, and helper engines (Diagnostics, AST, Format, SourceMap, Benchmark).
 
-Version: **1.1.0**
+Version: **1.2.0**
 
-> **1.1.0 — quality + engines.** Bracket matching in the JS structural checker is now type-aware, JSON string escaping is complete, the CSS tokenizer preserves values such as `rgb(255, 0, 0)`, HTTP callbacks are isolated with `pcall`, cache/`Configure` edge cases are handled, and three helper engines were added: a pure-Luau JSON decoder, `Luanium.Diagnostics`, `Luanium.AST`, and `Luanium.Format`. Full list in **Changelog**.
+> **1.2.0 — parsers, retry, maps & benches.** HTML gains a serializer, optional-end-tag rules, entity decoding; GET requests can retry on 408/429/5xx; `SourceMap` and `Benchmark` engines land alongside the existing Diagnostics / AST / Format helpers. Full list in **Changelog**.
 
 Repository structure (exactly two files):
 
@@ -24,7 +24,7 @@ local Luanium = loadstring(
     game:HttpGet("https://raw.githubusercontent.com/gaphop123/Luanium/main/luanium.luau")
 )()
 
-print(Luanium:GetVersion())  -- "1.1.0"
+print(Luanium:GetVersion())  -- "1.2.0"
 ```
 
 Replace the URL with a real raw file URL when you host the library. Luanium does **not** auto-update or execute code from untrusted sources beyond what you explicitly request via the HTTP API.
@@ -65,6 +65,8 @@ Luanium.HTTP:GetCapabilities()
 - `headers` / `Headers` — table of request headers
 - `timeout` / `Timeout` — seconds (best-effort)
 - `noCache` — skip GET cache
+- `retryCount` / `RetryCount` — extra GET attempts after the first (overrides `httpRetryCount`)
+- `retryDelay` / `RetryDelay` — base delay in seconds between retries (linear backoff)
 
 Response / callback result shape:
 
@@ -170,6 +172,7 @@ Luanium:ClearCache()
 Luanium:ResetSession()
 Luanium:Configure(options)
 Luanium:GetConfig()
+Luanium:Serialize(ast, opts?)   -- HTML AST → string
 ```
 
 An explicit `config.language` (anything other than `nil` / `"auto"`) is always respected by `Parse`, `Transform`, `Validate`, and `Compile` — auto-detection, including any plugin `detect()` hook, only runs when the language is left unset or `"auto"`.
@@ -251,7 +254,7 @@ end)
 
 | Language   | Detect | Parse | Transform | Compile | Notes |
 |------------|--------|-------|-----------|---------|-------|
-| HTML       | ✓      | ✓     | ✓ (ast/ir/source) | ✓ | Tags, attributes, text, comments, `<!DOCTYPE ...>`. `<script>` / `<style>` bodies are raw text (end tag may include optional whitespace before `>`). Not browser-grade. |
+| HTML       | ✓      | ✓     | ✓ (ast/ir/source) | ✓ | Tags, attributes, text, comments, `<!DOCTYPE ...>`. `<script>` / `<style>` bodies are raw text. Optional end tags (`li`, `p`, `td`, …), expanded void tags, basic entity decode. Serializer available (`Luanium:Serialize` / `Format.html`). Not browser-grade. |
 | CSS        | ✓      | ✓     | ✓         | ✓       | Rules, selectors (including `:pseudo-classes` / `::pseudo-elements`), declarations, comments, strings, numbers, dimensions, percentages, hashes, functions, parentheses. No full at-rules/cascade. |
 | JSON       | ✓      | ✓     | ✓         | ✓       | `HttpService` when available; otherwise a pure-Luau decoder/encoder with line/column errors and full string escaping. |
 | JavaScript | ✓      | ✗*    | ✗         | ✗       | *Stack-based bracket/string check (type-aware: `([)]` is rejected). Full parse → plugin or remote. |
@@ -332,11 +335,69 @@ end)
 local ok, css = Luanium.Format.minifyCss("a { color: red; } /* note */")
 local ok2, html = Luanium.Format.minifyHtml("<div>  hello  <span>x</span>  </div>")
 local ok3, json = Luanium.Format.json({ a = 1, b = true })
+
+-- HTML AST → string (pretty optional)
+local parsed = Luanium:Parse({ source = "<div><p>Hi", language = "html" })
+local ok4, rendered = Luanium.Format.html(parsed.output, { pretty = true })
+-- or: Luanium:Serialize(parsed.output, { pretty = true })
 ```
 
 - `minifyCss` strips comments and collapses safe whitespace outside strings.
 - `minifyHtml` is conservative: collapses text-node whitespace, leaves `<script>` / `<style>` bodies alone.
+- `html` / `Luanium:Serialize` walk the AST and emit markup (void tags, raw script/style, attribute escaping).
 - `json` is a thin wrapper around `Luanium.Json.serialize`.
+
+### SourceMap — `Luanium.SourceMap`
+
+Build a simple position map from an AST that already carries `line` / `column` on nodes.
+
+```lua
+local res = Luanium:Parse({ source = htmlSource, language = "html" })
+local map = Luanium.SourceMap.fromAst(res.output, htmlSource, "page.html")
+
+print(Luanium.SourceMap.summary(map).mappingCount)
+
+local hit = Luanium.SourceMap.lookup(map, 10, 3)
+-- hit.originalLine, hit.originalColumn, hit.name
+```
+
+### Benchmark — `Luanium.Benchmark`
+
+```lua
+local report = Luanium.Benchmark.run("parse-html", function()
+    return Luanium:Parse({ source = bigHtml, language = "html" })
+end, 20)
+
+print(report.average, report.min, report.max, report.median)
+
+-- Or time a pipeline stage directly
+local report2 = Luanium.Benchmark.pipeline({
+    source = bigHtml,
+    language = "html",
+    target = "ast",
+    iterations = 10,
+}, "compile")
+```
+
+### HTTP Retry
+
+GET requests can automatically retry on transport failure or HTTP 408 / 429 / 5xx. POST is never retried.
+
+```lua
+-- Global defaults
+Luanium:Configure({
+    httpRetryCount = 2,    -- two extra attempts (3 total)
+    httpRetryDelay = 0.4,  -- base delay; attempt n waits n * delay
+})
+
+-- Per-request override
+Luanium.HTTP:Get("https://example.com/data", {
+    retryCount = 3,
+    retryDelay = 0.5,
+}, function(res)
+    print(res.success, res.metadata and res.metadata.attempts)
+end)
+```
 
 ---
 
@@ -404,6 +465,8 @@ Defaults — adjustable at runtime via `Luanium:Configure({ ... })`:
 | Request timeout        | 30 s    | `requestTimeout`            |
 | Cache enabled          | `true`  | `allowCache` (boolean)      |
 | Remote fetch enabled   | `true`  | `allowRemoteFetch` (boolean)|
+| HTTP GET retry count   | `0`     | `httpRetryCount`            |
+| HTTP GET retry delay   | `0.35`s | `httpRetryDelay`            |
 
 ```lua
 local ok, err = Luanium:Configure({
@@ -460,7 +523,7 @@ Call `Luanium.HTTP:GetCapabilities()` and `Luanium:GetCapabilities()` at runtime
 local Luanium = loadstring(game:HttpGet("https://raw.githubusercontent.com/OWNER/Luanium/main/luanium.luau"))()
 
 -- Version & capabilities
-print(Luanium:GetVersion())  -- "1.1.0"
+print(Luanium:GetVersion())  -- "1.2.0"
 local caps = Luanium:GetCapabilities()
 
 -- Runtime configuration
@@ -485,8 +548,13 @@ end)
 local ok, data = Luanium.Json.parse('{"x":1}')
 local ok2, text = Luanium.Json.serialize({ x = 1 })
 
--- Format
+-- Format / serialize
 local ok3, minCss = Luanium.Format.minifyCss("a { color: #f00; }")
+local ser = Luanium:Serialize(ast, { pretty = true })
+
+-- Benchmark / SourceMap
+local bench = Luanium.Benchmark.pipeline({ source = html, language = "html" }, "parse")
+local map = Luanium.SourceMap.fromAst(ast, html, "x.html")
 
 -- Plugin
 Luanium:RegisterPlugin({ ... })
@@ -500,6 +568,15 @@ Luanium:ResetSession()
 ---
 
 ## Changelog
+
+### 1.2.0 — HTML serialize, retry, SourceMap, Benchmark
+
+**Added**
+- HTML serializer: `HtmlParser.serialize`, `Luanium:Serialize(ast, opts?)`, `Luanium.Format.html` — pretty mode, void tags, raw `<script>`/`<style>`, attribute escaping.
+- HTML parsing: optional end-tag rules (`li`, `p`, `td`, `tr`, …), expanded void tags, basic named/numeric entity decoding in text nodes.
+- HTTP GET retry via `Configure({ httpRetryCount, httpRetryDelay })` or per-request `retryCount` / `retryDelay`. Retries on transport errors and HTTP 408/429/5xx with linear backoff. POST is never retried.
+- `Luanium.SourceMap` — `new`, `add`, `fromAst`, `lookup`, `summary`.
+- `Luanium.Benchmark` — `run`, `measure`, `pipeline`, `now`.
 
 ### 1.1.0 — quality fixes + helper engines
 
