@@ -4,6 +4,17 @@
     Single-file library. All modules, adapters, parsers and plugin system live here.
     Designed for executor environments that may expose request / http_request / syn.request / http.request / game:HttpGet.
 
+    Changelog (1.2.0):
+    - Added: HTML serializer (HtmlParser.serialize / Luanium:Serialize /
+      Format.html) with pretty mode and void/raw-text handling.
+    - Added: HTML optional-end-tag rules (li, p, td, ...) and expanded void tags.
+    - Added: basic HTML entity decoding in text nodes (&lt; &gt; &amp; &#N; ...).
+    - Added: HTTP GET retry (DEFAULTS.httpRetryCount / httpRetryDelay and
+      per-request options.retryCount); retries on 408/429/5xx with linear backoff.
+    - Added: Luanium.SourceMap — build/lookup position maps from ASTs.
+    - Added: Luanium.Benchmark — time functions and pipeline stages.
+    - Bumped version to 1.2.0.
+
     Changelog (1.1.0):
     - Added: full pure-Luau JSON decoder (Json.parse works without HttpService,
       with line/column errors). Kept HttpService path when available.
@@ -76,7 +87,7 @@
 ]]
 
 local Luanium = {
-    _VERSION = "1.1.0",
+    _VERSION = "1.2.0",
     _NAME = "Luanium",
 }
 
@@ -156,6 +167,9 @@ local DEFAULTS = {
     requestTimeout = 30,
     allowCache = true,
     allowRemoteFetch = true,
+    -- HTTP GET retry (POST is never retried)
+    httpRetryCount = 0,                   -- extra attempts after the first; 0 = no retry
+    httpRetryDelay = 0.35,                -- base delay in seconds between retries
 }
 
 local state = {
@@ -475,43 +489,92 @@ local function doRequest(method, url, body, options, callback)
         return fail(errLimit)
     end
 
-    state.requestCount = state.requestCount + 1
+    -- Retry only applies to GET. Each attempt consumes the session request budget.
+    local retryCount = 0
+    if method == "GET" then
+        local optRetry = options.retryCount or options.RetryCount
+        if optRetry ~= nil then
+            retryCount = math.max(0, math.floor(tonumber(optRetry) or 0))
+        else
+            retryCount = math.max(0, math.floor(DEFAULTS.httpRetryCount or 0))
+        end
+    end
+    local retryDelay = options.retryDelay or options.RetryDelay or DEFAULTS.httpRetryDelay or 0.35
+    retryDelay = tonumber(retryDelay) or 0.35
 
     local ok, result
-    if state.transport then
-        ok, result = pcall(state.transport, method, url, headers, body, timeout)
-        if not ok then
-            return fail("Custom transport error: " .. tostring(result))
-        end
-        if type(result) == "table" then
-            -- normalizeResponse already infers Success from the status code
-            -- when the transport didn't set one explicitly; requiring
-            -- result.Success ~= nil here used to reject that common case.
-            result = normalizeResponse(result)
-        elseif type(result) == "string" then
-            -- transport returned body only
-            result = {
-                Success = true,
-                StatusCode = 200,
-                StatusMessage = "OK",
-                Headers = {},
-                Body = result,
-            }
+    local attempt = 0
+    local lastFailMsg = nil
+
+    while attempt <= retryCount do
+        if attempt > 0 then
+            -- Budget check for each retry attempt
+            local okLimit2, errLimit2 = enforceLimits()
+            if not okLimit2 then
+                return fail(errLimit2)
+            end
+            state.requestCount = state.requestCount + 1
+            -- Simple blocking delay (executor-friendly; no task.wait dependency)
+            local waitUntil = os.clock() + (retryDelay * attempt)
+            while os.clock() < waitUntil do end
         else
-            return fail("Custom transport returned unexpected value")
+            state.requestCount = state.requestCount + 1
         end
-    else
-        ok, result = callNativeRequest(method, url, headers, body, timeout)
-        if not ok then
-            return fail(result)
+
+        ok, result = nil, nil
+        if state.transport then
+            ok, result = pcall(state.transport, method, url, headers, body, timeout)
+            if not ok then
+                lastFailMsg = "Custom transport error: " .. tostring(result)
+                result = nil
+            elseif type(result) == "table" then
+                result = normalizeResponse(result)
+            elseif type(result) == "string" then
+                result = {
+                    Success = true,
+                    StatusCode = 200,
+                    StatusMessage = "OK",
+                    Headers = {},
+                    Body = result,
+                }
+            else
+                lastFailMsg = "Custom transport returned unexpected value"
+                result = nil
+            end
+        else
+            ok, result = callNativeRequest(method, url, headers, body, timeout)
+            if not ok then
+                lastFailMsg = result
+                result = nil
+            end
+        end
+
+        if result and result.Success then
+            break
+        end
+
+        if result and not result.Success then
+            lastFailMsg = "HTTP " .. tostring(result.StatusCode) .. " " .. tostring(result.StatusMessage)
+            -- Retry on 408/429/5xx for GET only
+            local code = result.StatusCode or 0
+            local retriable = (code == 408 or code == 429 or (code >= 500 and code <= 599))
+            if not retriable then
+                break
+            end
+        end
+
+        attempt = attempt + 1
+        if attempt > retryCount then
+            break
         end
     end
 
-    if not result.Success then
-        return fail("HTTP " .. tostring(result.StatusCode) .. " " .. tostring(result.StatusMessage), {
+    if not result or not result.Success then
+        return fail(lastFailMsg or "HTTP request failed", result and {
             statusCode = result.StatusCode,
             headers = result.Headers,
-        })
+            attempts = attempt + 1,
+        } or { attempts = attempt + 1 })
     end
 
     local bodyStr = result.Body or ""
@@ -710,6 +773,27 @@ end
 -- HTML Parser (basic)
 --------------------------------------------------------------------------------
 
+
+local function decodeHtmlEntities(s)
+    if not s or s == "" then return s end
+    s = string.gsub(s, "&lt;", "<")
+    s = string.gsub(s, "&gt;", ">")
+    s = string.gsub(s, "&amp;", "&")
+    s = string.gsub(s, "&quot;", '"')
+    s = string.gsub(s, "&apos;", "'")
+    s = string.gsub(s, "&nbsp;", " ")
+    s = string.gsub(s, "&#x(%x+);", function(h)
+        local n = tonumber(h, 16)
+        if n and n >= 0 and n < 128 then return string.char(n) end
+        return ""
+    end)
+    s = string.gsub(s, "&#(%d+);", function(d)
+        local n = tonumber(d, 10)
+        if n and n >= 0 and n < 128 then return string.char(n) end
+        return ""
+    end)
+    return s
+end
 local HtmlParser = {}
 
 function HtmlParser.tokenize(source)
@@ -875,11 +959,45 @@ function HtmlParser.parse(source)
     local voidTags = {
         area=true, base=true, br=true, col=true, embed=true, hr=true,
         img=true, input=true, link=true, meta=true, param=true, source=true,
-        track=true, wbr=true,
+        track=true, wbr=true, keygen=true, command=true,
     }
+    -- Tags whose end tag is optional in HTML5; opening a peer/ancestor closes them.
+    local optionalEnd = {
+        li=true, dt=true, dd=true, p=true, rt=true, rp=true,
+        optgroup=true, option=true, thead=true, tbody=true, tfoot=true,
+        tr=true, td=true, th=true, caption=true, colgroup=true,
+    }
+    local function closesOptional(openName, newName)
+        if not optionalEnd[openName] then return false end
+        if openName == "li" then return newName == "li" end
+        if openName == "dt" or openName == "dd" then return newName == "dt" or newName == "dd" end
+        if openName == "p" then
+            -- simplified: many block tags close <p>
+            local blocks = {
+                address=true, article=true, aside=true, blockquote=true, div=true,
+                dl=true, fieldset=true, footer=true, form=true, h1=true, h2=true,
+                h3=true, h4=true, h5=true, h6=true, header=true, hr=true, main=true,
+                nav=true, ol=true, p=true, pre=true, section=true, table=true, ul=true,
+            }
+            return blocks[newName] == true
+        end
+        if openName == "tr" then return newName == "tr" end
+        if openName == "td" or openName == "th" then return newName == "td" or newName == "th" or newName == "tr" end
+        if openName == "option" then return newName == "option" or newName == "optgroup" end
+        return false
+    end
 
     for _, tok in ipairs(tokens) do
         if tok.type == "start_tag" then
+            -- Auto-close optional-end tags when a peer/ancestor opener arrives
+            while #stack > 1 do
+                local top = stack[#stack]
+                if closesOptional(top.name, tok.name) then
+                    table.remove(stack)
+                else
+                    break
+                end
+            end
             local node = {
                 type = "element",
                 name = tok.name,
@@ -887,6 +1005,7 @@ function HtmlParser.parse(source)
                 children = {},
                 line = tok.line,
                 column = tok.column,
+                selfClosing = tok.selfClosing or voidTags[tok.name] or false,
             }
             local parent = stack[#stack]
             table.insert(parent.children, node)
@@ -908,7 +1027,7 @@ function HtmlParser.parse(source)
         elseif tok.type == "text" then
             table.insert(stack[#stack].children, {
                 type = "text",
-                value = tok.value,
+                value = decodeHtmlEntities(tok.value),
                 line = tok.line,
                 column = tok.column,
             })
@@ -936,6 +1055,118 @@ function HtmlParser.parse(source)
     end
 
     return root, diagnostics, tokens
+end
+
+
+function HtmlParser.serialize(node, opts)
+    opts = opts or {}
+    local pretty = opts.pretty == true
+    local indentStr = opts.indent or "  "
+    local voidTags = {
+        area=true, base=true, br=true, col=true, embed=true, hr=true,
+        img=true, input=true, link=true, meta=true, param=true, source=true,
+        track=true, wbr=true,
+    }
+    local rawTextTags = { script = true, style = true }
+
+    local function escapeAttr(s)
+        s = tostring(s or "")
+        s = string.gsub(s, "&", "&amp;")
+        s = string.gsub(s, '"', "&quot;")
+        s = string.gsub(s, "<", "&lt;")
+        s = string.gsub(s, ">", "&gt;")
+        return s
+    end
+
+    local function escapeText(s)
+        s = tostring(s or "")
+        s = string.gsub(s, "&", "&amp;")
+        s = string.gsub(s, "<", "&lt;")
+        s = string.gsub(s, ">", "&gt;")
+        return s
+    end
+
+    local parts = {}
+
+    local function write(s)
+        table.insert(parts, s)
+    end
+
+    local function attrsToString(attrs)
+        if not attrs then return "" end
+        local keys = {}
+        for k in pairs(attrs) do table.insert(keys, k) end
+        table.sort(keys)
+        local buf = {}
+        for _, k in ipairs(keys) do
+            local v = attrs[k]
+            if v == true then
+                table.insert(buf, " " .. k)
+            else
+                table.insert(buf, " " .. k .. '="' .. escapeAttr(v) .. '"')
+            end
+        end
+        return table.concat(buf)
+    end
+
+    local function emit(n, depth)
+        if not n then return end
+        local pad = pretty and string.rep(indentStr, depth) or ""
+        local nl = pretty and "\n" or ""
+
+        if n.type == "document" then
+            for _, c in ipairs(n.children or {}) do
+                emit(c, depth)
+            end
+        elseif n.type == "doctype" then
+            write(pad .. "<!" .. tostring(n.value or "DOCTYPE html") .. ">" .. nl)
+        elseif n.type == "comment" then
+            write(pad .. "<!--" .. tostring(n.value or "") .. "-->" .. nl)
+        elseif n.type == "text" then
+            local v = n.value or ""
+            if pretty then
+                -- trim pure-whitespace text nodes between elements
+                if string.match(v, "%S") then
+                    write(pad .. escapeText(v) .. nl)
+                end
+            else
+                write(escapeText(v))
+            end
+        elseif n.type == "element" then
+            local name = n.name or "div"
+            local open = "<" .. name .. attrsToString(n.attrs)
+            if voidTags[name] or n.selfClosing then
+                write(pad .. open .. " />" .. nl)
+            else
+                local children = n.children or {}
+                if rawTextTags[name] then
+                    -- do not escape script/style bodies
+                    local body = {}
+                    for _, c in ipairs(children) do
+                        if c.type == "text" then table.insert(body, c.value or "") end
+                    end
+                    write(pad .. open .. ">" .. table.concat(body) .. "</" .. name .. ">" .. nl)
+                elseif #children == 0 then
+                    write(pad .. open .. "></" .. name .. ">" .. nl)
+                elseif #children == 1 and children[1].type == "text" and not pretty then
+                    write(open .. ">" .. escapeText(children[1].value or "") .. "</" .. name .. ">")
+                else
+                    write(pad .. open .. ">" .. nl)
+                    for _, c in ipairs(children) do
+                        emit(c, depth + 1)
+                    end
+                    write(pad .. "</" .. name .. ">" .. nl)
+                end
+            end
+        end
+    end
+
+    emit(node, 0)
+    local out = table.concat(parts)
+    if pretty then
+        out = string.gsub(out, "\n+$", "\n")
+    end
+    return out
 end
 
 --------------------------------------------------------------------------------
@@ -1844,7 +2075,8 @@ function Format.minifyCss(source)
                 while i <= len and not (string.sub(source, i, i + 1) == "*/") do i = i + 1 end
                 i = i + 2
             elseif c == " " or c == "	" or c == "
-" or c == "" then
+" or c == "
+" then
                 -- keep single space only when needed between ident-like chars
                 local prev = out[#out]
                 local nextc = string.sub(source, i + 1, i + 1)
@@ -1905,14 +2137,16 @@ function Format.minifyHtml(source)
                 table.insert(out, c)
                 i = i + 1
             elseif c == " " or c == "	" or c == "
-" or c == "" then
+" or c == "
+" then
                 -- skip consecutive whitespace in text nodes; keep one space if between words
                 local prev = out[#out]
                 local k = i
                 while k <= len do
                     local ch = string.sub(source, k, k)
                     if ch == " " or ch == "	" or ch == "
-" or ch == "" then k = k + 1 else break end
+" or ch == "
+" then k = k + 1 else break end
                 end
                 local nextc = string.sub(source, k, k)
                 if prev and nextc ~= "" and nextc ~= "<" and string.match(prev, "%S") then
@@ -1928,7 +2162,155 @@ function Format.minifyHtml(source)
     return true, table.concat(out)
 end
 
+
+function Format.html(ast, opts)
+    if not isTable(ast) then
+        return false, "ast must be a table (HTML document node)"
+    end
+    local ok, out = pcall(HtmlParser.serialize, ast, opts or {})
+    if not ok then return false, tostring(out) end
+    return true, out
+end
+
 Luanium.Format = Format
+
+--------------------------------------------------------------------------------
+-- Source Map Engine
+--------------------------------------------------------------------------------
+
+local SourceMap = {}
+
+function SourceMap.new(source, fileName)
+    return {
+        fileName = fileName or "source",
+        source = source or "",
+        -- list of { generatedLine, generatedColumn, originalLine, originalColumn, name? }
+        mappings = {},
+    }
+end
+
+function SourceMap.add(map, genLine, genCol, origLine, origCol, name)
+    if not map then return end
+    table.insert(map.mappings, {
+        generatedLine = genLine,
+        generatedColumn = genCol,
+        originalLine = origLine,
+        originalColumn = origCol,
+        name = name,
+    })
+end
+
+-- Build a map from an HTML/CSS AST that already carries line/column on nodes.
+function SourceMap.fromAst(ast, source, fileName)
+    local map = SourceMap.new(source, fileName)
+    if Luanium.AST and Luanium.AST.walk then
+        Luanium.AST.walk(ast, function(node)
+            if node.line then
+                SourceMap.add(map, node.line, node.column or 1, node.line, node.column or 1, node.name or node.type)
+            end
+        end)
+    else
+        local function walk(n)
+            if not isTable(n) then return end
+            if n.line then
+                SourceMap.add(map, n.line, n.column or 1, n.line, n.column or 1, n.name or n.type)
+            end
+            if n.children then for _, c in ipairs(n.children) do walk(c) end end
+            if n.rules then for _, r in ipairs(n.rules) do walk(r) end end
+            if n.declarations then for _, d in ipairs(n.declarations) do walk(d) end end
+        end
+        walk(ast)
+    end
+    return map
+end
+
+function SourceMap.lookup(map, line, column)
+    if not map or not map.mappings then return nil end
+    local best = nil
+    for _, m in ipairs(map.mappings) do
+        if m.originalLine < line or (m.originalLine == line and m.originalColumn <= (column or 1)) then
+            best = m
+        elseif m.originalLine > line then
+            break
+        end
+    end
+    return best
+end
+
+function SourceMap.summary(map)
+    return {
+        fileName = map and map.fileName,
+        mappingCount = map and map.mappings and #map.mappings or 0,
+        sourceLength = map and map.source and #map.source or 0,
+    }
+end
+
+Luanium.SourceMap = SourceMap
+
+--------------------------------------------------------------------------------
+-- Benchmark Engine
+--------------------------------------------------------------------------------
+
+local Benchmark = {}
+
+function Benchmark.now()
+    return os.clock()
+end
+
+function Benchmark.run(name, fn, iterations)
+    iterations = math.max(1, math.floor(tonumber(iterations) or 1))
+    local samples = {}
+    local total = 0
+    local minT, maxT = math.huge, 0
+    local lastResult = nil
+    for i = 1, iterations do
+        local t0 = os.clock()
+        lastResult = fn()
+        local dt = os.clock() - t0
+        table.insert(samples, dt)
+        total = total + dt
+        if dt < minT then minT = dt end
+        if dt > maxT then maxT = dt end
+    end
+    table.sort(samples)
+    local median = samples[math.floor((#samples + 1) / 2)]
+    return {
+        name = name or "bench",
+        iterations = iterations,
+        total = total,
+        average = total / iterations,
+        min = minT,
+        max = maxT,
+        median = median,
+        samples = samples,
+        result = lastResult,
+    }
+end
+
+function Benchmark.measure(fn)
+    local t0 = os.clock()
+    local results = { fn() }
+    local dt = os.clock() - t0
+    return dt, table.unpack(results)
+end
+
+-- Convenience: time a Luanium pipeline stage
+function Benchmark.pipeline(config, stage)
+    stage = stage or "compile"
+    local fn
+    if stage == "parse" then
+        fn = function() return Luanium:Parse(config) end
+    elseif stage == "validate" then
+        fn = function() return Luanium:Validate(config) end
+    elseif stage == "transform" then
+        fn = function() return Luanium:Transform(config) end
+    else
+        fn = function() return Luanium:Compile(config) end
+    end
+    return Benchmark.run(stage, fn, config and config.iterations or 1)
+end
+
+Luanium.Benchmark = Benchmark
 
 --------------------------------------------------------------------------------
 -- Plugin system
@@ -2342,6 +2724,31 @@ end
 -- Public API
 --------------------------------------------------------------------------------
 
+
+function Luanium:Serialize(ast, opts)
+    if not isTable(ast) then
+        return makeResult({
+            success = false,
+            stage = "serialize",
+            error = { code = "INVALID_AST", message = "ast must be a table" },
+        })
+    end
+    local ok, out = pcall(HtmlParser.serialize, ast, opts or {})
+    if not ok then
+        return makeResult({
+            success = false,
+            stage = "serialize",
+            error = { code = "SERIALIZE_ERROR", message = tostring(out) },
+        })
+    end
+    return makeResult({
+        success = true,
+        stage = "serialize",
+        language = "html",
+        output = out,
+        metadata = { pretty = opts and opts.pretty == true },
+    })
+end
 function Luanium:GetVersion()
     return self._VERSION
 end
@@ -2463,6 +2870,10 @@ function Luanium:GetCapabilities()
             astEngine = true,
             jsonPureFallback = true,
             formatMinify = true,
+            sourceMap = true,
+            benchmark = true,
+            htmlSerialize = true,
+            httpRetry = true,
         },
         limitations = {
             "No automatic execution of fetched or compiled source",
@@ -2481,6 +2892,7 @@ end
 local CONFIGURABLE_NUMERIC_KEYS = {
     "maxSourceBytes", "maxResponseBytes", "maxCacheEntries",
     "maxCacheBytes", "maxRequestsPerSession", "requestTimeout",
+    "httpRetryCount", "httpRetryDelay",
 }
 local CONFIGURABLE_BOOLEAN_KEYS = { "allowCache", "allowRemoteFetch" }
 
